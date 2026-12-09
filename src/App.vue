@@ -31,10 +31,22 @@ const selectedSeat = ref(null);
 const highlightedSectorId = ref('');
 const sectorFocusNonce = ref(0);
 
+// Estado de pantalla completa del visor 3D
+const stadiumViewportRef = ref(null);
+const isFullscreen = ref(false);
+const isPseudoFullscreen = ref(false);
+const isExpandedView = computed(() => isFullscreen.value || isPseudoFullscreen.value);
+
 // Estado del menú interno dentro del mapa
 const isHudOpen = ref(true);
 const activeHudTab = ref('areas'); // 'areas' | 'event' | 'layers'
 const sectorSearch = ref('');
+
+// Estado del ticket de compra
+const ticketCurrency = ref('NIO'); // 'NIO' | 'USD'
+const purchaseStatus = ref('idle'); // 'idle' | 'processing' | 'confirmed'
+const ticketOrderCode = ref('');
+const NIO_EXCHANGE_RATE = 36.62;
 
 // Capas arquitectónicas por recinto
 const showGrandstandRoof = ref(true);
@@ -51,6 +63,7 @@ const wallSwatches = [
 
 const currentVenueMeta = computed(() => {
   if (activeVenue.value === 'soberania') {
+    const evObj = SOBERANIA_EVENTS[soberaniaEventType.value];
     return {
       id: 'soberania',
       code: 'EST-SOB // 01',
@@ -59,9 +72,11 @@ const currentVenueMeta = computed(() => {
       capacityText: `${soberaniaModel.value.seats.length.toLocaleString()} localidades cartografiadas`,
       events: Object.values(SOBERANIA_EVENTS),
       activeEvent: soberaniaEventType.value,
+      activeEventName: evObj?.name || 'Juego Oficial',
       sectors: soberaniaModel.value.sectors || []
     };
   }
+  const evObj = EVENT_CONFIGS[poliEventType.value];
   return {
     id: 'polideportivo',
     code: 'POL-AA // 02',
@@ -70,16 +85,200 @@ const currentVenueMeta = computed(() => {
     capacityText: `${poliModel.value.seats.length.toLocaleString()} localidades cartografiadas`,
     events: Object.values(EVENT_CONFIGS),
     activeEvent: poliEventType.value,
+    activeEventName: evObj?.name || 'Evento en Vivo',
     sectors: poliModel.value.sectors || []
   };
 });
 
+// ============================================================================
+// PANTALLA COMPLETA DEL VISOR 3D
+// ============================================================================
+async function toggleFullscreen() {
+  const el = stadiumViewportRef.value;
+  if (!el) return;
+
+  if (isFullscreen.value) {
+    try {
+      await document.exitFullscreen();
+    } catch {
+      isFullscreen.value = false;
+    }
+    return;
+  }
+
+  if (isPseudoFullscreen.value) {
+    isPseudoFullscreen.value = false;
+    return;
+  }
+
+  if (el.requestFullscreen) {
+    try {
+      await el.requestFullscreen();
+      return;
+    } catch {
+      // Fallback si el contenedor está en un entorno restringido
+    }
+  }
+  isPseudoFullscreen.value = true;
+}
+
+function handleFullscreenChange() {
+  isFullscreen.value = Boolean(
+    stadiumViewportRef.value && document.fullscreenElement === stadiumViewportRef.value
+  );
+}
+
+function handleGlobalKeyDown(e) {
+  if (e.key === 'Escape' && isPseudoFullscreen.value && !selectedSeat.value) {
+    isPseudoFullscreen.value = false;
+  }
+}
+
+// ============================================================================
+// CÁLCULO Y FORMATO DE PRECIOS POR SECTOR / BUTACA
+// ============================================================================
+function resolveBasePriceNio({
+  venueId,
+  eventId,
+  sectorId = '',
+  sectorName = '',
+  explicitPrice = null,
+  elevationY = 0
+}) {
+  if (typeof explicitPrice === 'number' && !Number.isNaN(explicitPrice) && explicitPrice > 0) {
+    return explicitPrice;
+  }
+
+  const label = `${sectorId} ${sectorName}`.toLowerCase();
+  const isConcert = eventId === 'concert';
+  const eventMultiplier = isConcert ? 1.45 : eventId === 'boxing' ? 1.3 : 1;
+
+  let baseNio = 450;
+
+  if (venueId === 'soberania') {
+    if (label.includes('vip') || label.includes('palco') || label.includes('suite')) {
+      baseNio = 1650;
+    } else if (
+      label.includes('home') ||
+      label.includes('plate') ||
+      label.includes('terreno') ||
+      label.includes('dugout')
+    ) {
+      baseNio = 1150;
+    } else if (label.includes('mezzanine') || label.includes('preferencial') || label.includes('club')) {
+      baseNio = 780;
+    } else if (
+      label.includes('jardin') ||
+      label.includes('jardín') ||
+      label.includes('outfield') ||
+      label.includes('bleacher')
+    ) {
+      baseNio = 260;
+    } else {
+      baseNio = elevationY > 7 ? 380 : 620;
+    }
+  } else {
+    if (
+      label.includes('courtside') ||
+      label.includes('ring') ||
+      label.includes('vip') ||
+      label.includes('duela')
+    ) {
+      baseNio = 1850;
+    } else if (
+      label.includes('preferencial') ||
+      label.includes('baja') ||
+      label.includes('lower') ||
+      label.includes('platea')
+    ) {
+      baseNio = 950;
+    } else if (
+      label.includes('alta') ||
+      label.includes('upper') ||
+      label.includes('general') ||
+      label.includes('graderia')
+    ) {
+      baseNio = 420;
+    } else {
+      baseNio = elevationY > 6.5 ? 450 : 880;
+    }
+  }
+
+  return Math.round((baseNio * eventMultiplier) / 10) * 10;
+}
+
+function formatMoney(amountNio, currency = ticketCurrency.value) {
+  if (currency === 'USD') {
+    const usd = amountNio / NIO_EXCHANGE_RATE;
+    return `$${usd.toFixed(2)} USD`;
+  }
+  return `C$ ${amountNio.toLocaleString('es-NI')}`;
+}
+
+const enrichedSectors = computed(() => {
+  return currentVenueMeta.value.sectors.map((sec) => {
+    const priceNio = resolveBasePriceNio({
+      venueId: currentVenueMeta.value.id,
+      eventId: currentVenueMeta.value.activeEvent,
+      sectorId: sec.id,
+      sectorName: sec.name,
+      explicitPrice: sec.price
+    });
+    return {
+      ...sec,
+      priceNio
+    };
+  });
+});
+
 const filteredSectors = computed(() => {
   const q = sectorSearch.value.trim().toLowerCase();
-  if (!q) return currentVenueMeta.value.sectors;
-  return currentVenueMeta.value.sectors.filter(
+  if (!q) return enrichedSectors.value;
+  return enrichedSectors.value.filter(
     (s) => s.name.toLowerCase().includes(q) || s.id.toLowerCase().includes(q)
   );
+});
+
+const selectedSeatTicket = computed(() => {
+  const seat = selectedSeat.value;
+  if (!seat) return null;
+
+  const matchedSector = enrichedSectors.value.find((s) => s.id === seat.sectorId);
+  const unitPriceNio = resolveBasePriceNio({
+    venueId: currentVenueMeta.value.id,
+    eventId: currentVenueMeta.value.activeEvent,
+    sectorId: seat.sectorId,
+    sectorName: seat.sectorName,
+    explicitPrice: seat.price ?? matchedSector?.price,
+    elevationY: Number(seat.y) || 0
+  });
+
+  const serviceFeeNio = Math.round((unitPriceNio * 0.08) / 5) * 5;
+  const totalNio = unitPriceNio + serviceFeeNio;
+
+  const coordX = typeof seat.x === 'number' ? seat.x.toFixed(1) : seat.x ?? '0.0';
+  const coordY = typeof seat.y === 'number' ? seat.y.toFixed(2) : seat.y ?? '0.0';
+  const coordZ = typeof seat.z === 'number' ? seat.z.toFixed(1) : seat.z ?? '0.0';
+
+  return {
+    seat,
+    venueName: currentVenueMeta.value.name,
+    venueCode: currentVenueMeta.value.code,
+    eventName: currentVenueMeta.value.activeEventName,
+    coordX,
+    coordY,
+    coordZ,
+    unitPriceNio,
+    serviceFeeNio,
+    totalNio,
+    formattedUnit: formatMoney(unitPriceNio),
+    formattedFee: formatMoney(serviceFeeNio),
+    formattedTotal: formatMoney(totalNio),
+    altTotal:
+      ticketCurrency.value === 'NIO'
+        ? formatMoney(totalNio, 'USD')
+        : formatMoney(totalNio, 'NIO')
+  };
 });
 
 const hasActiveSelection = computed(() => Boolean(selectedSeat.value || highlightedSectorId.value));
@@ -117,17 +316,34 @@ function clearSectorFocus() {
 
 function handleSelectSeat(seat) {
   selectedSeat.value = seat;
+  purchaseStatus.value = 'idle';
+  ticketOrderCode.value = '';
 }
 
 function handleExitSeatView() {
   selectedSeat.value = null;
+  purchaseStatus.value = 'idle';
+  ticketOrderCode.value = '';
 }
 
 function clearAllSelections() {
   if (!hasActiveSelection.value) return;
   selectedSeat.value = null;
   highlightedSectorId.value = '';
+  purchaseStatus.value = 'idle';
+  ticketOrderCode.value = '';
   sectorFocusNonce.value++;
+}
+
+function confirmTicketPurchase() {
+  if (!selectedSeatTicket.value || purchaseStatus.value !== 'idle') return;
+  purchaseStatus.value = 'processing';
+  setTimeout(() => {
+    const randomNum = Math.floor(100000 + Math.random() * 900000);
+    const prefix = activeVenue.value === 'soberania' ? 'SOB' : 'POL';
+    ticketOrderCode.value = `${prefix}-${randomNum}`;
+    purchaseStatus.value = 'confirmed';
+  }, 450);
 }
 
 function scrollToMapper() {
@@ -283,21 +499,27 @@ let cleanupHeroCanvas = null;
 
 onMounted(() => {
   cleanupHeroCanvas = initHeroNetworkCanvas();
+  document.addEventListener('fullscreenchange', handleFullscreenChange);
+  window.addEventListener('keydown', handleGlobalKeyDown);
 });
 
 onBeforeUnmount(() => {
   if (cleanupHeroCanvas) cleanupHeroCanvas();
   if (heroObserver) heroObserver.disconnect();
   if (networkRafId) cancelAnimationFrame(networkRafId);
+  document.removeEventListener('fullscreenchange', handleFullscreenChange);
+  window.removeEventListener('keydown', handleGlobalKeyDown);
 });
 
 watch(activeVenue, () => {
   selectedSeat.value = null;
+  purchaseStatus.value = 'idle';
+  ticketOrderCode.value = '';
 });
 </script>
 
 <template>
-  <div class="min-h-screen bg-obsidian text-alabaster font-sans selection:bg-gold/30 selection:text-gold-bright">
+  <div class="min-h-screen bg-obsidian text-alabaster font-sans antialiased selection:bg-gold/30 selection:text-gold-bright">
     <!-- ===================================================================== -->
     <!-- HEADER SOBREPUESTO CON SOMBRA DORADA                                  -->
     <!-- ===================================================================== -->
@@ -321,7 +543,7 @@ watch(activeVenue, () => {
 
           <div>
             <div class="flex items-center gap-2">
-              <span class="font-display font-bold tracking-wider text-sm sm:text-base text-alabaster uppercase">
+              <span class="font-display font-extrabold tracking-tight text-base sm:text-lg text-alabaster uppercase">
                 AURA<span class="text-gold-bright">MAP</span> 3D
               </span>
               <span class="hidden sm:inline-block font-mono text-[10px] tracking-widest px-2 py-0.5 rounded bg-gold/10 text-gold-bright border border-gold/25">
@@ -372,7 +594,7 @@ watch(activeVenue, () => {
           <button
             type="button"
             @click="scrollToMapper"
-            class="btn-vanguard btn-state-active px-4 py-2 rounded-xl text-xs font-semibold tracking-wider uppercase"
+            class="btn-vanguard btn-state-active px-4 py-2 rounded-xl text-xs font-bold tracking-wider uppercase"
           >
             Explorar Mapa 3D ↓
           </button>
@@ -391,13 +613,13 @@ watch(activeVenue, () => {
       <div class="hero-vignette absolute inset-0 pointer-events-none"></div>
 
       <div class="relative z-10 max-w-5xl mx-auto text-center">
-        <p class="font-mono text-xs sm:text-sm tracking-[0.28em] uppercase text-gold-bright mb-6">
-          GEMELO DIGITAL DE PRECISIÓN PERSPECTIVA OCULAR 360°
+        <p class="font-mono text-xs sm:text-sm tracking-[0.26em] uppercase text-gold-bright mb-6">
+          GEMELO DIGITAL DE PRECISIÓN • PERSPECTIVA OCULAR 360°
         </p>
 
-        <h1 class="font-display font-extrabold text-4xl sm:text-6xl lg:text-7xl tracking-tight leading-[1.06] text-alabaster uppercase">
+        <h1 class="font-display font-black text-4xl sm:text-6xl lg:text-[4.5rem] tracking-tight leading-[1.03] text-alabaster uppercase">
           CADA BUTACA,
-          <span class="block text-white bg-clip-text bg-linear-to-r from-alabaster via-gold-bright to-gold">
+          <span class="block text-transparent bg-clip-text bg-gradient-to-r from-alabaster via-gold-bright to-gold">
             SU PROPIO HORIZONTE.
           </span>
         </h1>
@@ -418,7 +640,7 @@ watch(activeVenue, () => {
           <button
             type="button"
             @click="scrollToMapper"
-            class="btn-vanguard btn-state-active px-7 py-3.5 rounded-xl text-xs sm:text-sm font-bold tracking-widest uppercase"
+            class="btn-vanguard btn-state-active px-7 py-3.5 rounded-xl text-xs sm:text-sm font-display font-bold tracking-widest uppercase"
           >
             Iniciar Mapeo Interactivo
           </button>
@@ -435,10 +657,16 @@ watch(activeVenue, () => {
     </section>
 
     <!-- ===================================================================== -->
-    <!-- ESPACIO DE TRABAJO DEL SIMULADOR 3D (SIN MENÚS EXTERNOS ARRIBA)       -->
+    <!-- ESPACIO DE TRABAJO DEL SIMULADOR 3D (CON PANTALLA COMPLETA)           -->
     <!-- ===================================================================== -->
     <main id="spatial-mapper-stage" class="mx-auto max-w-7xl px-4 sm:px-8 pt-8 pb-16">
-      <div class="relative rounded-2xl p-[1px] bg-gradient-to-b from-gold/45 via-gold/15 to-alabaster/10 shadow-gold-frame">
+      <div
+        ref="stadiumViewportRef"
+        :class="[
+          'venue-viewport relative rounded-2xl p-[1px] bg-gradient-to-b from-gold/45 via-gold/15 to-alabaster/10 shadow-gold-frame',
+          { 'is-pseudo-fullscreen': isPseudoFullscreen }
+        ]"
+      >
         <!-- Visor 3D -->
         <EstadioSoberaniaThreeViewer
           v-if="activeVenue === 'soberania'"
@@ -475,6 +703,186 @@ watch(activeVenue, () => {
         />
 
         <!-- ================================================================= -->
+        <!-- TICKET MODERNO CENTRADO EN LA PARTE INFERIOR DEL VISOR            -->
+        <!-- ================================================================= -->
+        <Transition name="ticket-dock">
+          <section
+            v-if="selectedSeatTicket"
+            aria-label="Boleto del asiento seleccionado"
+            @pointerdown.stop
+            @pointermove.stop
+            @pointerup.stop
+            @wheel.stop
+            class="absolute bottom-[68px] left-1/2 -translate-x-1/2 z-30 w-[94%] max-w-[790px] rounded-2xl bg-[#090b10]/92 backdrop-blur-2xl border border-gold/50 shadow-[0_24px_60px_-12px_rgba(0,0,0,0.92),0_0_32px_-8px_rgba(212,175,55,0.28)] overflow-hidden text-xs"
+          >
+            <!-- Línea de acento superior -->
+            <div class="h-[2px] w-full bg-gradient-to-r from-transparent via-gold-bright to-transparent opacity-80"></div>
+
+            <div class="flex flex-col md:flex-row items-stretch">
+              <!-- SECCIÓN PRINCIPAL IZQUIERDA: TODA LA INFORMACIÓN DEL ASIENTO -->
+              <div class="flex-1 p-3.5 sm:px-5 sm:py-3.5 flex flex-col justify-between gap-2.5 min-w-0">
+                <!-- Fila 1: Recinto, Evento y Estado de Visibilidad -->
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-gold/15 border border-gold/35 font-mono text-[10px] font-bold tracking-wider text-gold-bright uppercase shrink-0">
+                      <span class="w-1.5 h-1.5 rounded-full bg-gold-bright animate-pulse"></span>
+                      {{ selectedSeatTicket.venueCode }}
+                    </span>
+                    <span class="font-display font-bold text-xs sm:text-sm text-alabaster truncate">
+                      {{ selectedSeatTicket.venueName }}
+                    </span>
+                    <span class="hidden sm:inline text-sand-muted">•</span>
+                    <span class="hidden sm:inline text-[11px] text-sand-muted truncate">
+                      {{ selectedSeatTicket.eventName }}
+                    </span>
+                  </div>
+
+                  <span
+                    :class="[
+                      'inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono text-[10px] font-semibold border shrink-0',
+                      selectedSeatTicket.seat.blocked
+                        ? 'bg-amber-950/75 border-amber-500/45 text-amber-300'
+                        : 'bg-emerald-950/75 border-emerald-500/40 text-emerald-300'
+                    ]"
+                  >
+                    {{
+                      selectedSeatTicket.seat.blocked
+                        ? '⚠ Visibilidad obstruida'
+                        : '✓ Vista 360° despejada'
+                    }}
+                  </span>
+                </div>
+
+                <!-- Fila 2: Sector e ID de Asiento -->
+                <div class="flex flex-wrap items-baseline justify-between gap-2">
+                  <div class="min-w-0">
+                    <span class="font-mono text-[9px] uppercase tracking-widest text-sand-muted block">
+                      Localidad / Sector
+                    </span>
+                    <h3 class="font-display font-extrabold text-base sm:text-lg text-alabaster leading-tight truncate">
+                      {{ selectedSeatTicket.seat.sectorName }}
+                    </h3>
+                  </div>
+
+                  <div class="font-mono text-[10px] text-sand-muted bg-obsidian/90 px-2.5 py-1 rounded-lg border border-alabaster/10 shrink-0">
+                    ID: <strong class="text-alabaster">{{ selectedSeatTicket.seat.id }}</strong>
+                  </div>
+                </div>
+
+                <!-- Fila 3: Cuadrícula Técnica Completa del Asiento -->
+                <div class="grid grid-cols-4 gap-2 px-3 py-2 rounded-xl bg-obsidian/85 border border-alabaster/10 font-mono">
+                  <div>
+                    <div class="text-[9px] uppercase tracking-wider text-sand-muted">Fila</div>
+                    <div class="text-xs sm:text-sm font-bold text-alabaster mt-0.5">
+                      {{ selectedSeatTicket.seat.row }}
+                    </div>
+                  </div>
+
+                  <div class="border-l border-alabaster/10 pl-2.5">
+                    <div class="text-[9px] uppercase tracking-wider text-sand-muted">Asiento</div>
+                    <div class="text-xs sm:text-sm font-bold text-gold-bright mt-0.5">
+                      #{{ selectedSeatTicket.seat.number }}
+                    </div>
+                  </div>
+
+                  <div class="border-l border-alabaster/10 pl-2.5">
+                    <div class="text-[9px] uppercase tracking-wider text-sand-muted">Elevación</div>
+                    <div class="text-xs sm:text-sm font-bold text-slate-200 mt-0.5">
+                      {{ selectedSeatTicket.coordY }}m
+                    </div>
+                  </div>
+
+                  <div class="border-l border-alabaster/10 pl-2.5">
+                    <div class="text-[9px] uppercase tracking-wider text-sand-muted">Posición 3D</div>
+                    <div class="text-[11px] font-semibold text-slate-300 mt-0.5 truncate">
+                      {{ selectedSeatTicket.coordX }}, {{ selectedSeatTicket.coordZ }}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- SEPARADOR PERFORADO VERTICAL (DESKTOP) / HORIZONTAL (MÓVIL) -->
+              <div class="relative flex md:flex-col items-center justify-between">
+                <span class="w-4 h-4 -ml-2 md:ml-0 md:-mt-2 rounded-full bg-[#06080d] border border-gold/45 shrink-0"></span>
+                <div class="w-full md:w-px md:h-full border-t md:border-t-0 md:border-l border-dashed border-gold/40"></div>
+                <span class="w-4 h-4 -mr-2 md:mr-0 md:-mb-2 rounded-full bg-[#06080d] border border-gold/45 shrink-0"></span>
+              </div>
+
+              <!-- TALÓN DERECHO: PRECIO, MONEDA Y ACCIÓN DE COMPRA -->
+              <div class="md:w-[255px] shrink-0 p-3.5 sm:px-4 sm:py-3.5 bg-gradient-to-b from-[#131620]/90 to-[#0c0e14]/95 flex flex-col justify-between gap-2.5">
+                <div class="flex items-start justify-between gap-2">
+                  <div>
+                    <div class="font-mono text-[9px] uppercase tracking-widest text-gold-bright">
+                      Total a Pagar
+                    </div>
+                    <div class="font-display font-black text-xl sm:text-2xl text-alabaster leading-none mt-1">
+                      {{ selectedSeatTicket.formattedTotal }}
+                    </div>
+                    <div class="font-mono text-[10px] text-sand-muted mt-1">
+                      Base {{ selectedSeatTicket.formattedUnit }} + {{ selectedSeatTicket.formattedFee }} cargo
+                    </div>
+                  </div>
+
+                  <div class="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      @click="ticketCurrency = ticketCurrency === 'NIO' ? 'USD' : 'NIO'"
+                      title="Cambiar moneda (Córdobas / Dólares)"
+                      class="px-2 py-1 rounded-lg bg-obsidian hover:bg-slate-800 border border-gold/35 font-mono text-[10px] font-bold text-gold-bright transition cursor-pointer"
+                    >
+                      {{ ticketCurrency }} ⇄
+                    </button>
+                    <button
+                      type="button"
+                      @click="handleExitSeatView"
+                      title="Cerrar ticket y salir de la butaca"
+                      class="w-6 h-6 rounded-lg bg-obsidian hover:bg-slate-800 border border-alabaster/15 text-sand-muted hover:text-alabaster flex items-center justify-center transition cursor-pointer"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+
+                <template v-if="purchaseStatus === 'confirmed'">
+                  <div class="px-3 py-2 rounded-xl bg-emerald-950/80 border border-emerald-400/50 flex items-center justify-between gap-2">
+                    <div class="min-w-0">
+                      <div class="font-mono text-[9px] font-bold text-emerald-400 uppercase">
+                        ✓ Boleto Emitido
+                      </div>
+                      <div class="font-mono text-[11px] font-bold text-alabaster truncate">
+                        {{ ticketOrderCode }}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      @click="handleExitSeatView"
+                      class="px-2.5 py-1 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-[10px] transition cursor-pointer shrink-0"
+                    >
+                      Listo
+                    </button>
+                  </div>
+                </template>
+
+                <template v-else>
+                  <button
+                    type="button"
+                    :disabled="purchaseStatus === 'processing'"
+                    @click="confirmTicketPurchase"
+                    class="btn-vanguard w-full py-2.5 px-3.5 rounded-xl bg-gradient-to-r from-[#D4AF37] via-[#E8CC75] to-[#D4AF37] text-slate-950 font-display font-extrabold text-xs tracking-wide uppercase shadow-lg hover:brightness-105 disabled:opacity-60 transition cursor-pointer"
+                  >
+                    {{
+                      purchaseStatus === 'processing'
+                        ? 'Emitiendo Boleto...'
+                        : `Comprar • ${selectedSeatTicket.altTotal}`
+                    }}
+                  </button>
+                </template>
+              </div>
+            </div>
+          </section>
+        </Transition>
+
+        <!-- ================================================================= -->
         <!-- MENÚ INTERNO FLOTANTE DENTRO DEL ÁREA DE RENDERIZADO DEL MAPA      -->
         <!-- ================================================================= -->
         <aside
@@ -484,8 +892,8 @@ watch(activeVenue, () => {
           @wheel.stop
           class="absolute top-4 right-4 z-30 flex flex-col items-end max-w-[calc(100%-2rem)]"
         >
-          <!-- Botón / Cabecera Compacta Interna -->
-          <div class="flex items-center gap-2">
+          <!-- Barra Superior de Acciones Internas -->
+          <div class="flex flex-wrap items-center justify-end gap-2">
             <button
               v-if="highlightedSectorId && !selectedSeat"
               type="button"
@@ -495,6 +903,39 @@ watch(activeVenue, () => {
               Ver todo
             </button>
 
+            <!-- Botón Pantalla Completa -->
+            <button
+              type="button"
+              @click="toggleFullscreen"
+              :title="isExpandedView ? 'Salir de pantalla completa' : 'Ver estadio en pantalla completa'"
+              class="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-950/90 hover:bg-slate-900 border border-gold/45 text-xs font-semibold text-alabaster shadow-xl backdrop-blur-md transition cursor-pointer"
+            >
+              <svg
+                v-if="!isExpandedView"
+                class="w-3.5 h-3.5 text-gold-bright"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+              >
+                <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
+              </svg>
+              <svg
+                v-else
+                class="w-3.5 h-3.5 text-gold-bright"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+              >
+                <path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3" />
+              </svg>
+              <span class="hidden sm:inline">
+                {{ isExpandedView ? 'Salir Pantalla Completa' : 'Pantalla Completa' }}
+              </span>
+            </button>
+
+            <!-- Botón Colapsar/Expandir Menú -->
             <button
               type="button"
               @click="isHudOpen = !isHudOpen"
@@ -509,7 +950,14 @@ watch(activeVenue, () => {
           <!-- Panel Interno Desplegado sobre el Canvas -->
           <div
             v-if="isHudOpen"
-            class="mt-2.5 w-80 sm:w-[340px] max-h-[590px] flex flex-col rounded-2xl bg-slate-950/88 backdrop-blur-xl border border-gold/35 shadow-2xl overflow-hidden text-xs"
+            :class="[
+              'mt-2.5 w-80 sm:w-[340px] flex flex-col rounded-2xl bg-slate-950/88 backdrop-blur-xl border border-gold/35 shadow-2xl overflow-hidden text-xs transition-all',
+              selectedSeatTicket
+                ? 'max-h-[300px]'
+                : isExpandedView
+                  ? 'max-h-[calc(100vh-7rem)]'
+                  : 'max-h-[590px]'
+            ]"
           >
             <!-- Encabezado del Recinto dentro del HUD -->
             <div class="px-4 py-3 border-b border-alabaster/10 bg-carbon/60">
@@ -547,33 +995,6 @@ watch(activeVenue, () => {
               <div class="font-display font-bold text-sm text-alabaster mt-1 truncate">
                 {{ currentVenueMeta.name }}
               </div>
-            </div>
-
-            <!-- Tarjeta de Butaca Seleccionada (si existe) -->
-            <div
-              v-if="selectedSeat"
-              class="px-4 py-3 bg-emerald-950/50 border-b border-emerald-500/30 flex items-center justify-between gap-2"
-            >
-              <div class="min-w-0">
-                <div class="font-mono text-[10px] uppercase tracking-wider text-emerald-400 font-bold">
-                  ● Vista 360° Activa
-                </div>
-                <div class="text-alabaster font-semibold truncate mt-0.5">
-                  {{ selectedSeat.sectorName }}
-                </div>
-                <div class="font-mono text-[11px] text-slate-300">
-                  Fila <strong>{{ selectedSeat.row }}</strong> • Silla <strong>#{{ selectedSeat.number }}</strong>
-                  <span class="text-slate-400">({{ selectedSeat.y }}m)</span>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                @click="handleExitSeatView"
-                class="shrink-0 px-3 py-1.5 rounded-xl bg-[#D4AF37] hover:bg-[#E8CC75] text-black font-bold text-[11px] transition cursor-pointer"
-              >
-                ← Salir
-              </button>
             </div>
 
             <!-- Pestañas Internas -->
@@ -636,7 +1057,12 @@ watch(activeVenue, () => {
                 </button>
               </div>
 
-              <div class="overflow-y-auto pr-1 space-y-1.5 max-h-[360px] hud-scrollbar">
+              <div
+                :class="[
+                  'overflow-y-auto pr-1 space-y-1.5 hud-scrollbar',
+                  isExpandedView && !selectedSeatTicket ? 'max-h-[calc(100vh-18rem)]' : 'max-h-[360px]'
+                ]"
+              >
                 <button
                   v-for="sec in filteredSectors"
                   :key="sec.id"
@@ -650,11 +1076,11 @@ watch(activeVenue, () => {
                   ]"
                 >
                   <div class="min-w-0">
-                    <div class="font-semibold text-xs truncate">
+                    <div class="font-display font-semibold text-xs truncate">
                       {{ sec.name }}
                     </div>
                     <div class="font-mono text-[10px] text-sand-muted mt-0.5">
-                      ID: {{ sec.id }}
+                      {{ formatMoney(sec.priceNio) }} • {{ sec.activeSeats }} disp.
                     </div>
                   </div>
 
@@ -666,7 +1092,7 @@ watch(activeVenue, () => {
                         : 'bg-slate-900 border-slate-700 text-slate-300'
                     ]"
                   >
-                    {{ sec.activeSeats }} disp.
+                    Zoom
                   </span>
                 </button>
 
@@ -793,7 +1219,7 @@ watch(activeVenue, () => {
 </template>
 
 <style>
-@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@700;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&family=Outfit:wght@600;700;800;900&display=swap');
 
 :root {
   --bg-obsidian: #090a0d;
@@ -809,13 +1235,35 @@ watch(activeVenue, () => {
 }
 
 .font-display {
-  font-family: 'Syne', sans-serif;
+  font-family: 'Outfit', sans-serif;
+  letter-spacing: -0.02em;
 }
 .font-sans {
-  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-family: 'Manrope', sans-serif;
 }
 .font-mono {
   font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Expansión completa del contenedor 3D y su canvas hijo */
+.venue-viewport:fullscreen,
+.venue-viewport.is-pseudo-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  width: 100vw;
+  height: 100vh;
+  border-radius: 0;
+  padding: 0;
+  background-color: #04070f;
+}
+
+.venue-viewport:fullscreen > div,
+.venue-viewport.is-pseudo-fullscreen > div {
+  height: 100vh !important;
+  border-radius: 0 !important;
+  border: none !important;
 }
 
 .bg-obsidian {
@@ -856,6 +1304,12 @@ watch(activeVenue, () => {
 .border-gold\/45 {
   border-color: rgba(212, 175, 55, 0.45);
 }
+.border-gold\/50 {
+  border-color: rgba(212, 175, 55, 0.5);
+}
+.border-gold\/55 {
+  border-color: rgba(212, 175, 55, 0.55);
+}
 
 .shadow-gold-ambient {
   box-shadow:
@@ -887,6 +1341,19 @@ watch(activeVenue, () => {
 }
 .hud-scrollbar::-webkit-scrollbar-thumb:hover {
   background: rgba(232, 204, 117, 0.65);
+}
+
+/* Animación de entrada/salida para el ticket centrado inferior */
+.ticket-dock-enter-active,
+.ticket-dock-leave-active {
+  transition:
+    opacity 0.26s ease,
+    transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ticket-dock-enter-from,
+.ticket-dock-leave-to {
+  opacity: 0;
+  transform: translate(-50%, 18px) scale(0.97);
 }
 
 .btn-vanguard {
