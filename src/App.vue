@@ -392,7 +392,7 @@ watch(activeVenue, () => {
 
       <div class="relative z-10 max-w-5xl mx-auto text-center">
         <p class="font-mono text-xs sm:text-sm tracking-[0.28em] uppercase text-gold-bright mb-6">
-          GEMELO DIGITAL DE PRECISIÓN • PERSPECTIVA OCULAR 360°
+          GEMELO DIGITAL DE PRECISIÓN PERSPECTIVA OCULAR 360°
         </p>
 
         <h1 class="font-display font-extrabold text-4xl sm:text-6xl lg:text-7xl tracking-tight leading-[1.06] text-alabaster uppercase">
