@@ -13,15 +13,17 @@ import {
 const props = defineProps({
   seats: { type: Array, required: true },
   tierBlocks: { type: Array, required: true },
+  structuralWalls: { type: Array, default: () => [] },
   eventType: { type: String, default: 'baseball' },
   selectedSeat: { type: Object, default: null },
   highlightedSectorId: { type: String, default: '' },
+  focusNonce: { type: Number, default: 0 },
   showGrandstandRoof: { type: Boolean, default: true },
   showExteriorEnvironment: { type: Boolean, default: true },
   stadiumLightsOn: { type: Boolean, default: true }
 });
 
-const emit = defineEmits(['select-seat', 'exit-seat-view']);
+const emit = defineEmits(['select-seat', 'exit-seat-view', 'clear-sector']);
 
 const containerRef = ref(null);
 const hoveredSeat = ref(null);
@@ -43,10 +45,12 @@ let roofGroup = null;
 let ambientLight = null;
 let towerLights = [];
 
-// 2 capas instanciadas low-poly de alto rendimiento
 let seatShellMesh = null;
 let seatFrameMesh = null;
 let hiddenSeatIndex = -1;
+
+let cameraTransition = null;
+let preSeatCameraState = null;
 
 const raycaster = new THREE.Raycaster();
 const pointerNdc = new THREE.Vector2();
@@ -92,10 +96,104 @@ function disposeGroup(group) {
 }
 
 // ============================================================================
-// TEXTURAS PROCEDURALES CACHEADAS DEL CAMPO DE BÉISBOL
+// TRANSICIÓN SUAVE DE CÁMARA Y ZOOM PRECISO POR ÁREA
+// ============================================================================
+function startCameraTransition(endPos, endTarget, durationMs = 680) {
+  if (!camera || !controls) return;
+  controls.enableDamping = false;
+  cameraTransition = {
+    startPos: camera.position.clone(),
+    endPos: endPos.clone(),
+    startTarget: controls.target.clone(),
+    endTarget: endTarget.clone(),
+    startTime: performance.now(),
+    duration: durationMs
+  };
+}
+
+function focusOnSector(sectorId) {
+  if (!sectorId || !camera || !controls) return;
+
+  const rawSeats = toRaw(props.seats);
+  const sectorSeats = rawSeats.filter((s) => s.sectorId === sectorId);
+  if (sectorSeats.length === 0) return;
+
+  if (cameraMode.value === 'seat360') {
+    restoreHiddenSeat();
+    cameraMode.value = 'orbit';
+    camera.fov = 48;
+    camera.updateProjectionMatrix();
+    controls.enabled = true;
+    preSeatCameraState = null;
+    if (props.selectedSeat) {
+      emit('exit-seat-view');
+    }
+  }
+
+  let sumX = 0;
+  let sumY = 0;
+  let sumZ = 0;
+  let sumFx = 0;
+  let sumFz = 0;
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  for (let i = 0; i < sectorSeats.length; i++) {
+    const s = sectorSeats[i];
+    sumX += s.x;
+    sumY += s.y;
+    sumZ += s.z;
+    sumFx += Math.sin(s.yaw);
+    sumFz += Math.cos(s.yaw);
+    if (s.y < minY) minY = s.y;
+    if (s.y > maxY) maxY = s.y;
+  }
+
+  const count = sectorSeats.length;
+  const cx = sumX / count;
+  const cy = sumY / count;
+  const cz = sumZ / count;
+
+  const fLen = Math.hypot(sumFx, sumFz) || 1;
+  const fx = sumFx / fLen;
+  const fz = sumFz / fLen;
+
+  // Medir ancho lateral real perpendicular a la dirección frontal de la grada
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  for (let i = 0; i < sectorSeats.length; i++) {
+    const s = sectorSeats[i];
+    const lat = (s.x - cx) * -fz + (s.z - cz) * fx;
+    if (lat < minLat) minLat = lat;
+    if (lat > maxLat) maxLat = lat;
+  }
+
+  const lateralSpan = Math.max(5.0, maxLat - minLat);
+  const verticalSpan = Math.max(3.2, maxY - minY);
+
+  const fovRad = THREE.MathUtils.degToRad(48);
+  const aspect = camera.aspect || 1.6;
+  const fitWidthDist = (lateralSpan * 0.5) / (Math.tan(fovRad * 0.5) * aspect);
+  const fitHeightDist = (verticalSpan * 0.5) / Math.tan(fovRad * 0.5);
+
+  const zoomDist = Math.min(21.5, Math.max(10.0, Math.max(fitWidthDist, fitHeightDist) * 1.42 + 3.0));
+  const elevOffset = Math.max(2.8, Math.min(6.0, zoomDist * 0.36));
+
+  const endTarget = new THREE.Vector3(cx, cy + 0.35, cz);
+  const endPos = new THREE.Vector3(
+    cx + fx * zoomDist,
+    Math.max(2.5, endTarget.y + elevOffset),
+    cz + fz * zoomDist
+  );
+
+  startCameraTransition(endPos, endTarget, 680);
+}
+
+// ============================================================================
+// TEXTURAS PROCEDURALES CACHEADAS
 // ============================================================================
 function getBaseballFieldTexture() {
-  return getCachedTexture('soberania-baseball-field', () => {
+  return getCachedTexture('soberania-baseball-field-v2', () => {
     const canvas = document.createElement('canvas');
     canvas.width = 1024;
     canvas.height = 1024;
@@ -104,9 +202,9 @@ function getBaseballFieldTexture() {
     ctx.fillStyle = '#15803d';
     ctx.fillRect(0, 0, 1024, 1024);
 
-    for (let i = 0; i < 1024; i += 28) {
-      ctx.fillStyle = i % 56 === 0 ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.05)';
-      ctx.fillRect(0, i, 1024, 14);
+    for (let i = 0; i < 1024; i += 24) {
+      ctx.fillStyle = i % 48 === 0 ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.055)';
+      ctx.fillRect(0, i, 1024, 12);
     }
 
     const toPxX = (x) => ((x + 105) / 210) * 1024;
@@ -117,12 +215,12 @@ function getBaseballFieldTexture() {
     const homeY = toPxY(homeZ);
 
     ctx.strokeStyle = '#9a5b32';
-    ctx.lineWidth = 22;
+    ctx.lineWidth = 24;
     ctx.beginPath();
     ctx.arc(homeX, homeY, (119 / 210) * 1024, -Math.PI * 0.75, -Math.PI * 0.25);
     ctx.stroke();
 
-    ctx.fillStyle = '#b46938';
+    ctx.fillStyle = '#b86b35';
     ctx.beginPath();
     ctx.arc(homeX, toPxY(23.56), (29.5 / 210) * 1024, -Math.PI * 0.89, -Math.PI * 0.11);
     ctx.lineTo(homeX + 44, homeY + 28);
@@ -139,7 +237,7 @@ function getBaseballFieldTexture() {
     ctx.closePath();
     ctx.fill();
 
-    ctx.fillStyle = '#b46938';
+    ctx.fillStyle = '#b86b35';
     ctx.beginPath();
     ctx.arc(homeX, homeY, 22, 0, Math.PI * 2);
     ctx.fill();
@@ -182,18 +280,18 @@ function getBaseballFieldTexture() {
 }
 
 function getLedRibbonTexture() {
-  return getCachedTexture('soberania-led-ribbon', () => {
+  return getCachedTexture('soberania-led-ribbon-v2', () => {
     const canvas = document.createElement('canvas');
     canvas.width = 1024;
     canvas.height = 64;
     const ctx = canvas.getContext('2d');
 
     const grad = ctx.createLinearGradient(0, 0, canvas.width, 0);
-    grad.addColorStop(0, '#0f172a');
-    grad.addColorStop(0.3, '#0284c7');
+    grad.addColorStop(0, '#090d16');
+    grad.addColorStop(0.25, '#0284c7');
     grad.addColorStop(0.5, '#38bdf8');
-    grad.addColorStop(0.7, '#0284c7');
-    grad.addColorStop(1, '#0f172a');
+    grad.addColorStop(0.75, '#0284c7');
+    grad.addColorStop(1, '#090d16');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, 1024, 64);
 
@@ -208,36 +306,98 @@ function getLedRibbonTexture() {
   });
 }
 
-function getScoreboardTexture(titleText) {
-  return getCachedTexture(`soberania-board-${titleText}`, () => {
+function getMainFacadeSignTexture() {
+  return getCachedTexture('soberania-facade-sign', () => {
     const canvas = document.createElement('canvas');
-    canvas.width = 640;
-    canvas.height = 360;
+    canvas.width = 1024;
+    canvas.height = 160;
     const ctx = canvas.getContext('2d');
 
-    ctx.fillStyle = '#070b14';
-    ctx.fillRect(0, 0, 640, 360);
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(0, 0, 1024, 160);
 
-    ctx.strokeStyle = '#d4af37';
-    ctx.lineWidth = 8;
-    ctx.strokeRect(10, 10, 620, 340);
-
-    ctx.fillStyle = '#d4af37';
-    ctx.font = 'bold 24px sans-serif';
+    ctx.fillStyle = '#1e3a8a';
+    ctx.font = 'bold 42px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('ESTADIO NACIONAL SOBERANÍA', 320, 56);
+    ctx.fillText('ESTADIO NACIONAL SOBERANIA', 475, 96);
+
+    ctx.beginPath();
+    ctx.arc(865, 82, 34, 0, Math.PI * 2);
+    ctx.fillStyle = '#1d4ed8';
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#94a3b8';
+    ctx.stroke();
 
     ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 18px sans-serif';
+    ctx.fillText('ENS', 865, 88);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  });
+}
+
+function getScoreboardTexture(titleText) {
+  return getCachedTexture(`soberania-board-v2-${titleText}`, () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = 420;
+    const ctx = canvas.getContext('2d');
+
+    ctx.fillStyle = '#dc2626';
+    ctx.fillRect(0, 0, 640, 420);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(24, 18, 592, 46);
+    ctx.fillStyle = '#dc2626';
     ctx.font = 'bold 26px sans-serif';
-    ctx.fillText(titleText, 320, 128);
+    ctx.textAlign = 'center';
+    ctx.fillText('MANAGUA • NICARAGUA', 320, 50);
+
+    ctx.fillStyle = '#070b14';
+    ctx.fillRect(28, 76, 584, 316);
+
+    ctx.fillStyle = '#d4af37';
+    ctx.font = 'bold 22px sans-serif';
+    ctx.fillText('ESTADIO NACIONAL SOBERANÍA', 320, 118);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 24px sans-serif';
+    ctx.fillText(titleText, 320, 168);
 
     ctx.fillStyle = '#0f172a';
-    ctx.fillRect(52, 175, 536, 125);
+    ctx.fillRect(48, 200, 544, 145);
     ctx.fillStyle = '#38bdf8';
-    ctx.font = 'bold 22px monospace';
-    ctx.fillText('NICARAGUA   0 1 0  2 0 1  0 0 X  |  C: 4  H: 8  E: 0', 320, 224);
+    ctx.font = 'bold 21px monospace';
+    ctx.fillText('NICARAGUA   0 1 0  2 0 1  0 0 X  |  C: 4  H: 8  E: 0', 320, 255);
     ctx.fillStyle = '#94a3b8';
-    ctx.fillText('VISITANTE   0 0 1  0 0 0  1 0 0  |  C: 2  H: 5  E: 1', 320, 268);
+    ctx.fillText('VISITANTE   0 0 1  0 0 0  1 0 0  |  C: 2  H: 5  E: 1', 320, 305);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  });
+}
+
+function getOutfieldBannerTexture(label, bgHex, textHex) {
+  return getCachedTexture(`soberania-banner-${label}`, () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 512;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+
+    ctx.fillStyle = bgHex;
+    ctx.fillRect(0, 0, 512, 128);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(4, 4, 504, 120);
+
+    ctx.fillStyle = textHex;
+    ctx.font = 'bold 42px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, 256, 78);
 
     const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;
@@ -264,12 +424,11 @@ function buildStadiumInterior() {
 
   const moundMesh = new THREE.Mesh(
     new THREE.CylinderGeometry(1.2, 2.7, 0.28, 20),
-    new THREE.MeshStandardMaterial({ color: '#b46938', roughness: 0.85 })
+    new THREE.MeshStandardMaterial({ color: '#b86b35', roughness: 0.85 })
   );
   moundMesh.position.set(0, 0.14, SOBERANIA_DIMENSIONS.moundZ);
   stadiumGroup.add(moundMesh);
 
-  // Barda Perimetral de Jardines (geometrías compartidas)
   const wallMat = new THREE.MeshStandardMaterial({ color: '#064e3b', roughness: 0.65 });
   const hrLineMat = new THREE.MeshStandardMaterial({
     color: '#facc15',
@@ -277,11 +436,18 @@ function buildStadiumInterior() {
     emissiveIntensity: 0.35
   });
 
+  const bannerMaterials = [
+    new THREE.MeshStandardMaterial({ map: getOutfieldBannerTexture('EZA CAPITAL', '#0f172a', '#f8fafc') }),
+    new THREE.MeshStandardMaterial({ map: getOutfieldBannerTexture('CREDLEASING', '#1e3a8a', '#ffffff') }),
+    new THREE.MeshStandardMaterial({ map: getOutfieldBannerTexture('SOBERANÍA 360', '#dc2626', '#ffffff') })
+  ];
+
   const segments = 36;
-  const rFence = 121.5;
+  const rFence = SOBERANIA_DIMENSIONS.centerFenceDist;
   const segLen = ((Math.PI * 0.5) / segments) * rFence + 0.18;
   const wallSegGeo = new THREE.BoxGeometry(segLen, 3.2, 0.55);
   const topTrimGeo = new THREE.BoxGeometry(segLen, 0.22, 0.62);
+  const adBoardGeo = new THREE.BoxGeometry(segLen * 0.9, 1.9, 0.12);
 
   for (let i = 0; i < segments; i++) {
     const a1 = -Math.PI * 0.25 + (i / segments) * (Math.PI * 0.5);
@@ -291,48 +457,140 @@ function buildStadiumInterior() {
     const x2 = Math.sin(a2) * rFence;
     const z2 = homeZ - Math.cos(a2) * rFence;
     const angle = Math.atan2(-(z2 - z1), x2 - x1);
+    const mx = (x1 + x2) / 2;
+    const mz = (z1 + z2) / 2;
 
     const wallSeg = new THREE.Mesh(wallSegGeo, wallMat);
-    wallSeg.position.set((x1 + x2) / 2, 1.6, (z1 + z2) / 2);
+    wallSeg.position.set(mx, 1.6, mz);
     wallSeg.rotation.y = angle;
 
     const topTrim = new THREE.Mesh(topTrimGeo, hrLineMat);
-    topTrim.position.set((x1 + x2) / 2, 3.25, (z1 + z2) / 2);
+    topTrim.position.set(mx, 3.25, mz);
     topTrim.rotation.y = angle;
 
     stadiumGroup.add(wallSeg, topTrim);
+
+    if (i % 3 === 1) {
+      const adBoard = new THREE.Mesh(adBoardGeo, bannerMaterials[i % bannerMaterials.length]);
+      adBoard.position.set(mx, 1.55, mz + 0.32);
+      adBoard.rotation.y = angle;
+      stadiumGroup.add(adBoard);
+    }
   }
 
-  // Talud de Grama Natural detrás de la barda
+  [-1, 1].forEach((side) => {
+    const foulJoinWall = new THREE.Mesh(
+      new THREE.BoxGeometry(19.5, 3.5, 0.75),
+      new THREE.MeshStandardMaterial({ color: '#f1f5f9', roughness: 0.5 })
+    );
+    foulJoinWall.position.set(side * 79.5, 1.75, homeZ - 76.5);
+    foulJoinWall.rotation.y = side * (Math.PI / 4);
+    stadiumGroup.add(foulJoinWall);
+  });
+
   const bermMat = new THREE.MeshStandardMaterial({ color: '#15803d', roughness: 0.85 });
-  const bermGeo = new THREE.BoxGeometry(10.5, 2.6, 13.5);
+  const bermGeo = new THREE.BoxGeometry(11.8, 5.2, 14.5);
   for (let i = 0; i < 24; i++) {
     const a = -Math.PI * 0.22 + ((i + 0.5) / 24) * (Math.PI * 0.44);
-    const rBerm = 129.5;
+    const rBerm = 128.5;
     const berm = new THREE.Mesh(bermGeo, bermMat);
-    berm.position.set(Math.sin(a) * rBerm, 1.1, homeZ - Math.cos(a) * rBerm);
+    berm.position.set(Math.sin(a) * rBerm, 2.1, homeZ - Math.cos(a) * rBerm);
     berm.rotation.y = -a;
     berm.rotation.x = -0.18;
     stadiumGroup.add(berm);
   }
 
-  // Postes de Foul Amarillos
+  const flagPoleMat = new THREE.MeshStandardMaterial({ color: '#e2e8f0', metalness: 0.7 });
+  const flagMat = new THREE.MeshStandardMaterial({ color: '#1d4ed8', side: THREE.DoubleSide });
+  const flagPoleGeo = new THREE.CylinderGeometry(0.08, 0.12, 9.5, 8);
+  const flagClothGeo = new THREE.BoxGeometry(2.4, 1.4, 0.05);
+
+  [-0.25, -0.21, -0.17].forEach((fa) => {
+    const fx = Math.sin(fa) * 131.5;
+    const fz = homeZ - Math.cos(fa) * 131.5;
+    const pole = new THREE.Mesh(flagPoleGeo, flagPoleMat);
+    pole.position.set(fx, 6.2, fz);
+
+    const cloth = new THREE.Mesh(flagClothGeo, flagMat);
+    cloth.position.set(fx + 1.2, 10.0, fz);
+    stadiumGroup.add(pole, cloth);
+  });
+
+  const battersEyeGroup = new THREE.Group();
+  battersEyeGroup.position.set(0, 6.2, homeZ - 125.5);
+  const eyePanel = new THREE.Mesh(
+    new THREE.BoxGeometry(24, 11.5, 1.4),
+    new THREE.MeshStandardMaterial({ color: '#090b10', roughness: 0.9 })
+  );
+  const eyeFrame = new THREE.Mesh(
+    new THREE.BoxGeometry(24.8, 12.2, 0.8),
+    new THREE.MeshStandardMaterial({ color: '#1e293b', metalness: 0.5 })
+  );
+  eyeFrame.position.z = -0.4;
+  battersEyeGroup.add(eyePanel, eyeFrame);
+  stadiumGroup.add(battersEyeGroup);
+
+  const boardTex = getScoreboardTexture(SOBERANIA_EVENTS[props.eventType]?.name || 'Juego Oficial');
+  const jumbotronGroup = new THREE.Group();
+  jumbotronGroup.position.set(-34, 14.5, -81);
+  jumbotronGroup.rotation.y = 0.28;
+
+  const screenMesh = new THREE.Mesh(
+    new THREE.BoxGeometry(25, 15.5, 0.9),
+    new THREE.MeshStandardMaterial({
+      map: boardTex,
+      emissive: '#ffffff',
+      emissiveMap: boardTex,
+      emissiveIntensity: 0.65
+    })
+  );
+  jumbotronGroup.add(screenMesh);
+
+  const sideBoardMat = new THREE.MeshStandardMaterial({
+    map: getOutfieldBannerTexture('NICARAGUA • BÉISBOL', '#f8fafc', '#1e3a8a')
+  });
+  const sideBoard1 = new THREE.Mesh(new THREE.BoxGeometry(16, 10.5, 0.5), sideBoardMat);
+  sideBoard1.position.set(-22.5, -2.2, 1.5);
+  sideBoard1.rotation.y = 0.14;
+  const sideBoard2 = new THREE.Mesh(new THREE.BoxGeometry(14, 10.5, 0.5), sideBoardMat);
+  sideBoard2.position.set(-39, -2.2, 4.8);
+  sideBoard2.rotation.y = 0.26;
+  jumbotronGroup.add(sideBoard1, sideBoard2);
+
+  const steelMat = new THREE.MeshStandardMaterial({ color: '#cbd5e1', metalness: 0.65, roughness: 0.35 });
+  const colGeo = new THREE.BoxGeometry(0.55, 24, 0.55);
+  const backColGeo = new THREE.BoxGeometry(0.45, 24, 0.45);
+  const crossGeo = new THREE.BoxGeometry(23, 0.4, 3.6);
+
+  for (const px of [-9.5, -3.2, 3.2, 9.5]) {
+    const col = new THREE.Mesh(colGeo, steelMat);
+    col.position.set(px, -2.5, -1.8);
+    const backCol = new THREE.Mesh(backColGeo, steelMat);
+    backCol.position.set(px, -2.5, -4.8);
+    jumbotronGroup.add(col, backCol);
+  }
+  for (const py of [-11, -6, -1, 4, 8]) {
+    const cross = new THREE.Mesh(crossGeo, steelMat);
+    cross.position.set(0, py, -3.3);
+    jumbotronGroup.add(cross);
+  }
+  stadiumGroup.add(jumbotronGroup);
+
   const poleDist = SOBERANIA_DIMENSIONS.foulPoleDist;
   const poleX = poleDist * Math.SQRT1_2;
   const poleZ = homeZ - poleDist * Math.SQRT1_2;
   const poleMat = new THREE.MeshStandardMaterial({
     color: '#facc15',
     emissive: '#eab308',
-    emissiveIntensity: 0.5
+    emissiveIntensity: 0.55
   });
-  const poleGeo = new THREE.CylinderGeometry(0.18, 0.24, 17, 10);
+  const poleGeo = new THREE.CylinderGeometry(0.18, 0.24, 18.5, 10);
   [-1, 1].forEach((side) => {
     const pole = new THREE.Mesh(poleGeo, poleMat);
-    pole.position.set(side * poleX, 8.5, poleZ);
+    pole.position.set(side * poleX, 9.25, poleZ);
     stadiumGroup.add(pole);
   });
 
-  // Dugouts de 1ra y 3ra Base
   const dugoutMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.5 });
   const dugoutGeo = new THREE.BoxGeometry(15, 1.35, 2.5);
   [-1, 1].forEach((side) => {
@@ -342,7 +600,6 @@ function buildStadiumInterior() {
     stadiumGroup.add(dugout);
   });
 
-  // Cinturón LED Curvo y Cabina de Prensa
   const suiteWhiteMat = new THREE.MeshStandardMaterial({ color: '#f1f5f9', roughness: 0.45 });
   const suiteGlassMat = new THREE.MeshStandardMaterial({
     color: '#0f172a',
@@ -354,76 +611,39 @@ function buildStadiumInterior() {
     map: ledTex,
     emissive: '#38bdf8',
     emissiveMap: ledTex,
-    emissiveIntensity: 0.7
+    emissiveIntensity: 0.72
   });
 
-  const ledSegGeo = new THREE.BoxGeometry(3.4, 0.75, 0.35);
-  const boxBaseGeo = new THREE.BoxGeometry(3.8, 3.8, 4.2);
-  const glassBandGeo = new THREE.BoxGeometry(3.85, 1.5, 4.3);
+  const ledSegGeo = new THREE.BoxGeometry(3.55, 0.8, 0.4);
+  const boxBaseGeo = new THREE.BoxGeometry(4.1, 4.2, 4.6);
+  const glassBandGeo = new THREE.BoxGeometry(4.15, 1.6, 4.7);
 
   const suiteSegments = 14;
   for (let i = 0; i < suiteSegments; i++) {
     const theta = -0.68 + ((i + 0.5) / suiteSegments) * 1.36;
 
     const ledSeg = new THREE.Mesh(ledSegGeo, ledMat);
-    ledSeg.position.set(Math.sin(theta) * 32.0, 10.65, homeZ + Math.cos(theta) * 32.0);
+    ledSeg.position.set(Math.sin(theta) * 33.45, 10.65, homeZ + Math.cos(theta) * 33.45);
     ledSeg.rotation.y = theta;
     stadiumGroup.add(ledSeg);
 
-    if (Math.abs(theta) < 0.36) {
+    if (Math.abs(theta) < 0.38) {
       const boxBase = new THREE.Mesh(boxBaseGeo, suiteWhiteMat);
-      boxBase.position.set(Math.sin(theta) * 48.2, 22.2, homeZ + Math.cos(theta) * 48.2);
+      boxBase.position.set(Math.sin(theta) * 47.4, 21.6, homeZ + Math.cos(theta) * 47.4);
       boxBase.rotation.y = theta;
 
       const glassBand = new THREE.Mesh(glassBandGeo, suiteGlassMat);
-      glassBand.position.set(Math.sin(theta) * 48.0, 22.4, homeZ + Math.cos(theta) * 48.0);
+      glassBand.position.set(Math.sin(theta) * 47.2, 21.8, homeZ + Math.cos(theta) * 47.2);
       glassBand.rotation.y = theta;
 
       stadiumGroup.add(boxBase, glassBand);
     }
   }
 
-  // Pantalla Gigante (Jumbotron)
-  const boardTex = getScoreboardTexture(SOBERANIA_EVENTS[props.eventType]?.name || 'Juego Oficial');
-  const jumbotronGroup = new THREE.Group();
-  jumbotronGroup.position.set(-34, 13.5, -83);
-  jumbotronGroup.rotation.y = 0.28;
-
-  const screenMesh = new THREE.Mesh(
-    new THREE.BoxGeometry(24, 13, 0.8),
-    new THREE.MeshStandardMaterial({
-      map: boardTex,
-      emissive: '#ffffff',
-      emissiveMap: boardTex,
-      emissiveIntensity: 0.6
-    })
-  );
-  jumbotronGroup.add(screenMesh);
-
-  const steelMat = new THREE.MeshStandardMaterial({ color: '#cbd5e1', metalness: 0.6, roughness: 0.35 });
-  const colGeo = new THREE.BoxGeometry(0.55, 22, 0.55);
-  const backColGeo = new THREE.BoxGeometry(0.45, 22, 0.45);
-  const crossGeo = new THREE.BoxGeometry(22, 0.4, 3.2);
-
-  for (const px of [-9, -3, 3, 9]) {
-    const col = new THREE.Mesh(colGeo, steelMat);
-    col.position.set(px, -2.5, -1.6);
-    const backCol = new THREE.Mesh(backColGeo, steelMat);
-    backCol.position.set(px, -2.5, -4.2);
-    jumbotronGroup.add(col, backCol);
-  }
-  for (const py of [-10, -5, 0, 5]) {
-    const cross = new THREE.Mesh(crossGeo, steelMat);
-    cross.position.set(0, py, -2.9);
-    jumbotronGroup.add(cross);
-  }
-  stadiumGroup.add(jumbotronGroup);
-
-  // Bloques de concreto bajo graderías
   const rawBlocks = toRaw(props.tierBlocks);
   if (rawBlocks.length > 0) {
     const boxGeo = new THREE.BoxGeometry(1, 1, 1);
-    const tierMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.88 });
+    const tierMat = new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.82 });
     const instancedTiers = new THREE.InstancedMesh(boxGeo, tierMat, rawBlocks.length);
 
     for (let i = 0; i < rawBlocks.length; i++) {
@@ -441,7 +661,31 @@ function buildStadiumInterior() {
     stadiumGroup.add(instancedTiers);
   }
 
-  // Techo Voladizo Blanco Segmentado
+  const rawWalls = toRaw(props.structuralWalls);
+  if (rawWalls.length > 0) {
+    const wallGeo = new THREE.BoxGeometry(1, 1, 1);
+    const wallStructMat = new THREE.MeshStandardMaterial({ roughness: 0.58, metalness: 0.08 });
+    const instancedWalls = new THREE.InstancedMesh(wallGeo, wallStructMat, rawWalls.length);
+
+    for (let i = 0; i < rawWalls.length; i++) {
+      const w = rawWalls[i];
+      tempPos.set(w.x, w.y, w.z);
+      tempEuler.set(0, w.rotY || 0, 0);
+      tempQuat.setFromEuler(tempEuler);
+      tempScale.set(w.w, w.h, w.d);
+      tempMatrix.compose(tempPos, tempQuat, tempScale);
+      instancedWalls.setMatrixAt(i, tempMatrix);
+
+      tempColor.set(w.tone === 'dark' ? '#1e293b' : '#f1f5f9');
+      instancedWalls.setColorAt(i, tempColor);
+    }
+    tempScale.set(1, 1, 1);
+    instancedWalls.instanceMatrix.needsUpdate = true;
+    if (instancedWalls.instanceColor) instancedWalls.instanceColor.needsUpdate = true;
+    instancedWalls.computeBoundingSphere();
+    stadiumGroup.add(instancedWalls);
+  }
+
   roofGroup = new THREE.Group();
   roofGroup.visible = props.showGrandstandRoof;
 
@@ -456,15 +700,20 @@ function buildStadiumInterior() {
     metalness: 0.65,
     roughness: 0.35
   });
+  const lampPanelMat = new THREE.MeshStandardMaterial({
+    color: '#ffffff',
+    emissive: '#fef9c3',
+    emissiveIntensity: 1.7
+  });
 
-  const centerPanelGeo = new THREE.BoxGeometry(4.3, 0.32, 21.5);
-  const centerRibGeo = new THREE.BoxGeometry(0.26, 0.85, 22.0);
-  const centerRoofSegs = 12;
+  const centerPanelGeo = new THREE.BoxGeometry(4.6, 0.34, 22.0);
+  const centerRibGeo = new THREE.BoxGeometry(0.28, 0.85, 22.5);
+  const centerRoofSegs = 14;
 
   for (let i = 0; i < centerRoofSegs; i++) {
-    const theta = -0.58 + ((i + 0.5) / centerRoofSegs) * 1.16;
-    const isHighCenter = Math.abs(theta) < 0.36;
-    const roofY = isHighCenter ? 26.2 : 23.4;
+    const theta = -0.78 + ((i + 0.5) / centerRoofSegs) * 1.56;
+    const isHighCenter = Math.abs(theta) < 0.38;
+    const roofY = isHighCenter ? 25.8 : 23.0;
     const rRoof = 41.2;
     const rx = Math.sin(theta) * rRoof;
     const rz = homeZ + Math.cos(theta) * rRoof;
@@ -483,10 +732,10 @@ function buildStadiumInterior() {
   }
 
   const wingRibGeo = new THREE.BoxGeometry(0.25, 0.8, 19.0);
-  const addWingRoof = (sideSign, alongStart, alongEnd, roofY) => {
+  const addWingRoof = (sideSign, alongStart, alongEnd, roofY, lat = 35.2, depth = 18.5) => {
     const steps = 6;
     const stepLen = (alongEnd - alongStart) / steps;
-    const wingPanelGeo = new THREE.BoxGeometry(stepLen + 0.2, 0.32, 18.5);
+    const wingPanelGeo = new THREE.BoxGeometry(stepLen + 0.25, 0.32, depth);
     const dirAlongX = sideSign * Math.SQRT1_2;
     const dirAlongZ = -Math.SQRT1_2;
     const dirOutX = sideSign * Math.SQRT1_2;
@@ -494,7 +743,6 @@ function buildStadiumInterior() {
 
     for (let i = 0; i < steps; i++) {
       const along = alongStart + (i + 0.5) * stepLen;
-      const lat = 35.2;
       const rx = dirAlongX * along + dirOutX * lat;
       const rz = homeZ + dirAlongZ * along + dirOutZ * lat;
 
@@ -510,11 +758,27 @@ function buildStadiumInterior() {
     }
   };
 
-  addWingRoof(-1, 25, 50, 22.2);
-  addWingRoof(-1, 52, 75, 20.8);
-  addWingRoof(1, 25, 65, 22.2);
+  addWingRoof(-1, 22, 72, 21.8);
+  addWingRoof(1, 22, 65, 21.8);
+  addWingRoof(1, 73.5, 104.5, 16.8, 22.8, 15.5);
 
-  // 6 Torres de Iluminación Monumentales
+  const lfRoofGroup = new THREE.Group();
+  const lfMidAlong = 92.6;
+  const lfLat = 21.8;
+  lfRoofGroup.position.set(
+    -Math.SQRT1_2 * lfMidAlong - Math.SQRT1_2 * lfLat,
+    14.6,
+    homeZ - Math.SQRT1_2 * lfMidAlong + Math.SQRT1_2 * lfLat
+  );
+  lfRoofGroup.rotation.y = -Math.PI / 4;
+
+  const lfCanopy = new THREE.Mesh(new THREE.BoxGeometry(24.5, 0.35, 14.5), whiteRoofMat);
+  lfCanopy.rotation.x = 0.14;
+  const lfRoofLamp = new THREE.Mesh(new THREE.BoxGeometry(6.5, 1.4, 0.5), lampPanelMat);
+  lfRoofLamp.position.set(0, 1.35, -6.2);
+  lfRoofGroup.add(lfCanopy, lfRoofLamp);
+  roofGroup.add(lfRoofGroup);
+
   const towerPositions = [
     [-46, 78],
     [46, 78],
@@ -524,11 +788,6 @@ function buildStadiumInterior() {
     [64, -68]
   ];
   const mastMat = new THREE.MeshStandardMaterial({ color: '#475569', metalness: 0.6 });
-  const lampPanelMat = new THREE.MeshStandardMaterial({
-    color: '#ffffff',
-    emissive: '#fef9c3',
-    emissiveIntensity: 1.7
-  });
   const mastGeo = new THREE.CylinderGeometry(0.45, 0.8, 36, 10);
   const bankGeo = new THREE.BoxGeometry(7.2, 4.2, 0.9);
 
@@ -548,7 +807,7 @@ function buildStadiumInterior() {
 }
 
 // ============================================================================
-// 2. ARQUITECTURA EXTERIOR DEL ESTADIO SOBERANÍA
+// 2. ARQUITECTURA EXTERIOR
 // ============================================================================
 function buildStadiumExterior() {
   disposeGroup(exteriorGroup);
@@ -558,64 +817,88 @@ function buildStadiumExterior() {
   const homeZ = SOBERANIA_DIMENSIONS.homeZ;
 
   const plazaFloor = new THREE.Mesh(
-    new THREE.PlaneGeometry(340, 340),
-    new THREE.MeshStandardMaterial({ color: '#1e242b', roughness: 0.92 })
+    new THREE.PlaneGeometry(360, 360),
+    new THREE.MeshStandardMaterial({ color: '#1b2028', roughness: 0.92 })
   );
   plazaFloor.rotation.x = -Math.PI / 2;
   plazaFloor.position.y = -0.05;
   exteriorGroup.add(plazaFloor);
 
   const parkGrassMat = new THREE.MeshStandardMaterial({ color: '#14532d', roughness: 0.9 });
-  const parkRing = new THREE.Mesh(new THREE.RingGeometry(132, 175, 40), parkGrassMat);
+  const parkRing = new THREE.Mesh(new THREE.RingGeometry(132, 180, 40), parkGrassMat);
   parkRing.rotation.x = -Math.PI / 2;
   parkRing.position.set(0, -0.03, 5);
   exteriorGroup.add(parkRing);
 
-  const facadeWhiteMat = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.48 });
+  const facadeWhiteMat = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.46 });
+  const concourseDeckMat = new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.65 });
   const columnMat = new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.4 });
   const lobbyGlassMat = new THREE.MeshStandardMaterial({
     color: '#0c4a6e',
     roughness: 0.15,
-    metalness: 0.75
+    metalness: 0.78
+  });
+  const latticeMat = new THREE.MeshStandardMaterial({
+    color: '#94a3b8',
+    wireframe: true
   });
   const redBannerMat = new THREE.MeshStandardMaterial({ color: '#dc2626', roughness: 0.5 });
 
-  const wallPanelGeo = new THREE.BoxGeometry(4.2, 20.0, 1.1);
-  const pillarGeo = new THREE.BoxGeometry(0.85, 21.4, 2.2);
-  const glassFacadeGeo = new THREE.BoxGeometry(3.6, 15.0, 1.35);
-  const bannerGeo = new THREE.BoxGeometry(1.1, 7.6, 0.2);
+  const wallPanelGeo = new THREE.BoxGeometry(4.4, 19.6, 1.2);
+  const deckSlabGeo = new THREE.BoxGeometry(4.6, 0.65, 6.2);
+  const pillarGeo = new THREE.BoxGeometry(0.95, 21.0, 2.3);
+  const glassFacadeGeo = new THREE.BoxGeometry(3.8, 13.5, 1.45);
+  const latticeBandGeo = new THREE.BoxGeometry(4.2, 3.2, 0.35, 4, 2, 1);
 
-  const extSegments = 20;
+  const extSegments = 24;
   for (let i = 0; i < extSegments; i++) {
-    const theta = -0.78 + ((i + 0.5) / extSegments) * 1.56;
+    const theta = -0.94 + ((i + 0.5) / extSegments) * 1.88;
     const rWall = 50.2;
     const wx = Math.sin(theta) * rWall;
     const wz = homeZ + Math.cos(theta) * rWall;
 
     const wallPanel = new THREE.Mesh(wallPanelGeo, facadeWhiteMat);
-    wallPanel.position.set(wx, 10.0, wz);
+    wallPanel.position.set(wx, 9.8, wz);
     wallPanel.rotation.y = theta;
 
+    const deckSlab = new THREE.Mesh(deckSlabGeo, concourseDeckMat);
+    deckSlab.position.set(Math.sin(theta) * 47.8, 9.4, homeZ + Math.cos(theta) * 47.8);
+    deckSlab.rotation.y = theta;
+
     const pillar = new THREE.Mesh(pillarGeo, columnMat);
-    pillar.position.set(Math.sin(theta) * 51.0, 10.7, homeZ + Math.cos(theta) * 51.0);
+    pillar.position.set(Math.sin(theta) * 51.0, 10.5, homeZ + Math.cos(theta) * 51.0);
     pillar.rotation.y = theta;
 
-    if (Math.abs(theta) < 0.34) {
+    const lattice = new THREE.Mesh(latticeBandGeo, latticeMat);
+    lattice.position.set(Math.sin(theta) * 50.6, 18.8, homeZ + Math.cos(theta) * 50.6);
+    lattice.rotation.y = theta;
+
+    if (Math.abs(theta) < 0.38) {
       const glassFacade = new THREE.Mesh(glassFacadeGeo, lobbyGlassMat);
-      glassFacade.position.set(wx, 8.2, wz);
+      glassFacade.position.set(wx, 7.2, wz);
       glassFacade.rotation.y = theta;
       exteriorGroup.add(glassFacade);
-    } else if (i % 2 === 0) {
-      const banner = new THREE.Mesh(bannerGeo, redBannerMat);
-      banner.position.set(Math.sin(theta) * 50.9, 12.2, homeZ + Math.cos(theta) * 50.9);
-      banner.rotation.y = theta;
-      exteriorGroup.add(banner);
     }
 
-    exteriorGroup.add(wallPanel, pillar);
+    exteriorGroup.add(wallPanel, deckSlab, pillar, lattice);
   }
 
-  const wingColGeo = new THREE.BoxGeometry(0.85, 20.4, 2.1);
+  const signTex = getMainFacadeSignTexture();
+  const signBoard = new THREE.Mesh(
+    new THREE.BoxGeometry(26.0, 3.5, 0.5),
+    new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.35 })
+  );
+  signBoard.position.set(0, 11.4, homeZ + 53.6);
+  exteriorGroup.add(signBoard);
+
+  [-1, 1].forEach((side) => {
+    const sidePav = new THREE.Mesh(new THREE.BoxGeometry(15.5, 4.4, 6.6), facadeWhiteMat);
+    sidePav.position.set(side * 28.5, 9.6, homeZ + 43.5);
+    sidePav.rotation.y = -side * 0.56;
+    exteriorGroup.add(sidePav);
+  });
+
+  const wingColGeo = new THREE.BoxGeometry(0.9, 20.0, 2.2);
   const buildWingExteriorWall = (sideSign, alongStart, alongEnd) => {
     const span = alongEnd - alongStart;
     const midAlong = (alongStart + alongEnd) / 2;
@@ -629,68 +912,94 @@ function buildStadiumExterior() {
     const wx = dirAlongX * midAlong + dirOutX * lat;
     const wz = homeZ + dirAlongZ * midAlong + dirOutZ * lat;
 
-    const wingWall = new THREE.Mesh(new THREE.BoxGeometry(span, 19.2, 1.2), facadeWhiteMat);
-    wingWall.position.set(wx, 9.6, wz);
+    const wingWall = new THREE.Mesh(new THREE.BoxGeometry(span, 18.8, 1.3), facadeWhiteMat);
+    wingWall.position.set(wx, 9.4, wz);
     wingWall.rotation.y = sideSign * (Math.PI / 4);
-    exteriorGroup.add(wingWall);
+
+    const wingDeck = new THREE.Mesh(new THREE.BoxGeometry(span, 0.65, 4.5), concourseDeckMat);
+    wingDeck.position.set(
+      dirAlongX * midAlong + dirOutX * 42.4,
+      9.4,
+      homeZ + dirAlongZ * midAlong + dirOutZ * 42.4
+    );
+    wingDeck.rotation.y = sideSign * (Math.PI / 4);
+
+    exteriorGroup.add(wingWall, wingDeck);
 
     for (let a = alongStart; a <= alongEnd; a += 6) {
       const px = dirAlongX * a + dirOutX * (lat + 0.8);
       const pz = homeZ + dirAlongZ * a + dirOutZ * (lat + 0.8);
       const col = new THREE.Mesh(wingColGeo, columnMat);
-      col.position.set(px, 10.2, pz);
+      col.position.set(px, 10.0, pz);
       col.rotation.y = sideSign * (Math.PI / 4);
       exteriorGroup.add(col);
     }
   };
 
-  buildWingExteriorWall(-1, 22, 74);
-  buildWingExteriorWall(1, 22, 65);
+  buildWingExteriorWall(-1, 18, 74);
+  buildWingExteriorWall(1, 18, 66);
+
+  const lfExtGroup = new THREE.Group();
+  const lfMidAlong = 92.6;
+  const lfExtLat = 26.8;
+  lfExtGroup.position.set(
+    -Math.SQRT1_2 * lfMidAlong - Math.SQRT1_2 * lfExtLat,
+    0,
+    homeZ - Math.SQRT1_2 * lfMidAlong + Math.SQRT1_2 * lfExtLat
+  );
+  lfExtGroup.rotation.y = -Math.PI / 4;
+
+  const lfBackWall = new THREE.Mesh(new THREE.BoxGeometry(23.8, 13.8, 1.3), facadeWhiteMat);
+  lfBackWall.position.y = 6.9;
+  lfExtGroup.add(lfBackWall);
+
+  const lfStair = new THREE.Mesh(new THREE.BoxGeometry(11.5, 1.4, 2.2), facadeWhiteMat);
+  lfStair.position.set(5.5, 4.8, 1.6);
+  lfStair.rotation.z = -0.52;
+  lfExtGroup.add(lfStair);
+
+  const lfBannerGeo = new THREE.BoxGeometry(1.3, 6.2, 0.2);
+  for (const bx of [-7.5, -2.5, 2.5, 7.5]) {
+    const b = new THREE.Mesh(lfBannerGeo, redBannerMat);
+    b.position.set(bx, 7.2, 0.72);
+    lfExtGroup.add(b);
+  }
+  exteriorGroup.add(lfExtGroup);
+
+  const rfExtGroup = new THREE.Group();
+  const rfMidAlong = 89.0;
+  const rfExtLat = 28.0;
+  rfExtGroup.position.set(
+    Math.SQRT1_2 * rfMidAlong + Math.SQRT1_2 * rfExtLat,
+    0,
+    homeZ - Math.SQRT1_2 * rfMidAlong + Math.SQRT1_2 * rfExtLat
+  );
+  rfExtGroup.rotation.y = Math.PI / 4;
+
+  const rfBackWall = new THREE.Mesh(new THREE.BoxGeometry(31.8, 15.2, 1.3), facadeWhiteMat);
+  rfBackWall.position.y = 7.6;
+  rfExtGroup.add(rfBackWall);
+  exteriorGroup.add(rfExtGroup);
 
   const mainPlaza = new THREE.Mesh(
-    new THREE.BoxGeometry(46, 0.25, 28),
-    new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.7 })
+    new THREE.BoxGeometry(74, 0.22, 38),
+    new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.72 })
   );
-  mainPlaza.position.set(0, 0.12, homeZ + 63);
+  mainPlaza.position.set(0, 0.11, homeZ + 70);
   exteriorGroup.add(mainPlaza);
 
-  const gateCanopy = new THREE.Mesh(
-    new THREE.BoxGeometry(24, 0.6, 8),
-    new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.3 })
-  );
-  gateCanopy.position.set(0, 6.2, homeZ + 53);
-  const goldTrim = new THREE.Mesh(
-    new THREE.BoxGeometry(24.2, 0.35, 8.2),
-    new THREE.MeshStandardMaterial({ color: '#d4af37', metalness: 0.7, roughness: 0.25 })
-  );
-  goldTrim.position.set(0, 6.55, homeZ + 53);
-  exteriorGroup.add(gateCanopy, goldTrim);
+  const yellowCurbMat = new THREE.MeshStandardMaterial({ color: '#facc15', roughness: 0.45 });
+  const islandTurfMat = new THREE.MeshStandardMaterial({ color: '#15803d', roughness: 0.85 });
 
-  const rfPavilion = new THREE.Group();
-  rfPavilion.position.set(84, 0, -34);
-  rfPavilion.rotation.y = -0.55;
+  [-26, -9, 9, 26].forEach((ix, idx) => {
+    const islandGroup = new THREE.Group();
+    islandGroup.position.set(ix, 0.24, homeZ + 76 + (idx % 2) * 3);
+    islandGroup.rotation.y = (idx - 1.5) * 0.22;
 
-  const pavBody = new THREE.Mesh(new THREE.BoxGeometry(22, 8.5, 13), facadeWhiteMat);
-  pavBody.position.y = 4.25;
-  const pavRoof = new THREE.Mesh(new THREE.BoxGeometry(25, 0.5, 16), facadeWhiteMat);
-  pavRoof.position.y = 9.0;
-  pavRoof.rotation.x = 0.12;
-  rfPavilion.add(pavBody, pavRoof);
-
-  const pavBannerGeo = new THREE.BoxGeometry(1.4, 5.2, 0.2);
-  for (const bx of [-7, -2.5, 2.5, 7]) {
-    const b = new THREE.Mesh(pavBannerGeo, redBannerMat);
-    b.position.set(bx, 4.6, 6.6);
-    rfPavilion.add(b);
-  }
-  exteriorGroup.add(rfPavilion);
-
-  const auxFieldMat = new THREE.MeshStandardMaterial({ color: '#16a34a', roughness: 0.8 });
-  const miniFieldGeo = new THREE.BoxGeometry(18, 0.15, 26);
-  [-102, -124].forEach((ax) => {
-    const miniField = new THREE.Mesh(miniFieldGeo, auxFieldMat);
-    miniField.position.set(ax, 0.08, -32);
-    exteriorGroup.add(miniField);
+    const curb = new THREE.Mesh(new THREE.BoxGeometry(10.5, 0.24, 6.2), yellowCurbMat);
+    const turf = new THREE.Mesh(new THREE.BoxGeometry(9.4, 0.28, 5.1), islandTurfMat);
+    islandGroup.add(curb, turf);
+    exteriorGroup.add(islandGroup);
   });
 
   const parkingLot = new THREE.Mesh(
@@ -713,6 +1022,26 @@ function buildStadiumExterior() {
     }
   }
 
+  const treeOfLifeConfigs = [
+    { x: 112, z: -65, color: '#ef4444' },
+    { x: 122, z: -32, color: '#22d3ee' },
+    { x: 132, z: 2, color: '#e879f9' }
+  ];
+  treeOfLifeConfigs.forEach(({ x, z, color }) => {
+    const tolMat = new THREE.MeshStandardMaterial({
+      color,
+      emissive: color,
+      emissiveIntensity: 1.8,
+      roughness: 0.2
+    });
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.85, 8.5, 8), tolMat);
+    trunk.position.set(x, 4.25, z);
+    const canopy = new THREE.Mesh(new THREE.TorusGeometry(4.2, 0.42, 8, 20), tolMat);
+    canopy.position.set(x, 10.5, z);
+    canopy.rotation.y = 0.45;
+    exteriorGroup.add(trunk, canopy);
+  });
+
   const trunkMat = new THREE.MeshStandardMaterial({ color: '#451a03' });
   const foliageMat = new THREE.MeshStandardMaterial({ color: '#15803d', roughness: 0.85 });
   const trunkGeo = new THREE.CylinderGeometry(0.35, 0.5, 3.2, 8);
@@ -727,7 +1056,7 @@ function buildStadiumExterior() {
     [72, 85],
     [-112, 22],
     [-118, 52],
-    [132, 12],
+    [132, 34],
     [132, 68]
   ];
   treeCoords.forEach(([tx, tz]) => {
@@ -784,7 +1113,7 @@ function buildEventOverlay() {
 }
 
 // ============================================================================
-// 4. BUTACAS INSTANCIADAS DE ALTO RENDIMIENTO (2 CAPAS LOW-POLY)
+// 4. BUTACAS INSTANCIADAS + RESALTE DE ÁREA
 // ============================================================================
 function setSeatShellMatrix(index, seat, hidden = false) {
   if (!seatShellMesh) return;
@@ -821,7 +1150,7 @@ function buildInstancedSeats() {
   const shellGeo = createOptimizedSeatShellGeometry();
   const frameGeo = createOptimizedSeatFrameGeometry();
 
-  const shellMat = new THREE.MeshStandardMaterial({ roughness: 0.42, metalness: 0.1 });
+  const shellMat = new THREE.MeshStandardMaterial({ roughness: 0.4, metalness: 0.12 });
   const frameMat = new THREE.MeshStandardMaterial({ color: '#111827', roughness: 0.65, metalness: 0.35 });
 
   seatShellMesh = new THREE.InstancedMesh(shellGeo, shellMat, count);
@@ -858,9 +1187,13 @@ function updateSeatColors() {
     if (s.id === selId) {
       tempColor.set('#10b981');
     } else if (s.blocked) {
-      tempColor.set('#334155');
-    } else if (hlSector && s.sectorId === hlSector) {
-      tempColor.set('#f59e0b');
+      tempColor.set('#1e293b');
+    } else if (hlSector) {
+      if (s.sectorId === hlSector) {
+        tempColor.set('#fbbf24');
+      } else {
+        tempColor.set(s.baseColor).multiplyScalar(0.38);
+      }
     } else {
       tempColor.set(s.baseColor);
     }
@@ -873,7 +1206,7 @@ function updateSeatColors() {
 }
 
 // ============================================================================
-// 5. CÁMARA 360° SIN OBSTRUCCIONES EN BUTACA
+// 5. CÁMARA 360° Y RETORNO AL ÁREA CON ZOOM
 // ============================================================================
 function restoreHiddenSeat() {
   const rawSeats = toRaw(props.seats);
@@ -886,6 +1219,15 @@ function restoreHiddenSeat() {
 
 function enterSeat360(seat) {
   if (!seat || !camera || !controls) return;
+
+  if (cameraMode.value === 'orbit') {
+    preSeatCameraState = {
+      pos: camera.position.clone(),
+      target: controls.target.clone()
+    };
+  }
+
+  cameraTransition = null;
   cameraMode.value = 'seat360';
   controls.enabled = false;
   hoveredSeat.value = null;
@@ -899,7 +1241,6 @@ function enterSeat360(seat) {
     hiddenSeatIndex = seatIdx;
   }
 
-  // Ojos adelantados +0.18m sobre el cojín y +1.18m sobre el escalón
   const sinY = Math.sin(seat.yaw);
   const cosY = Math.cos(seat.yaw);
   const eyeX = seat.x + sinY * 0.18;
@@ -907,7 +1248,7 @@ function enterSeat360(seat) {
   const eyeZ = seat.z + cosY * 0.18;
   camera.position.set(eyeX, eyeY, eyeZ);
 
-  const target = SOBERANIA_EVENTS[props.eventType]?.focalTarget || { x: 0, y: 0.8, z: 18 };
+  const target = SOBERANIA_EVENTS[props.eventType]?.focalTarget || { x: 0, y: 0.9, z: 21.5 };
   const dx = target.x - eyeX;
   const dy = target.y - eyeY;
   const dz = target.z - eyeZ;
@@ -926,12 +1267,21 @@ function exitSeat360() {
   restoreHiddenSeat();
   cameraMode.value = 'orbit';
   if (!camera || !controls) return;
+
   camera.fov = 48;
   camera.updateProjectionMatrix();
-  camera.position.set(0, 74, 128);
-  controls.target.set(0, 6, 4);
   controls.enabled = true;
-  controls.update();
+
+  if (preSeatCameraState) {
+    const saved = preSeatCameraState;
+    preSeatCameraState = null;
+    startCameraTransition(saved.pos, saved.target, 550);
+  } else if (props.highlightedSectorId) {
+    focusOnSector(props.highlightedSectorId);
+  } else {
+    startCameraTransition(new THREE.Vector3(0, 74, 134), new THREE.Vector3(0, 6, 4), 600);
+  }
+
   emit('exit-seat-view');
 }
 
@@ -949,7 +1299,7 @@ function lookPreset(dir) {
     const seat = props.selectedSeat;
     const sinY = Math.sin(seat.yaw);
     const cosY = Math.cos(seat.yaw);
-    const target = SOBERANIA_EVENTS[props.eventType]?.focalTarget || { x: 0, y: 0.8, z: 18 };
+    const target = SOBERANIA_EVENTS[props.eventType]?.focalTarget || { x: 0, y: 0.9, z: 21.5 };
     const dx = target.x - (seat.x + sinY * 0.18);
     const dy = target.y - (seat.y + 1.18);
     const dz = target.z - (seat.z + cosY * 0.18);
@@ -969,30 +1319,27 @@ function lookPreset(dir) {
 }
 
 function setCameraViewPreset(preset) {
-  if (isSeated360.value) exitSeat360();
+  if (isSeated360.value) {
+    preSeatCameraState = null;
+    exitSeat360();
+  }
   if (!camera || !controls) return;
 
   if (preset === 'panoramic') {
-    camera.position.set(0, 74, 128);
-    controls.target.set(0, 6, 4);
+    startCameraTransition(new THREE.Vector3(0, 74, 134), new THREE.Vector3(0, 6, 4), 650);
   } else if (preset === 'exterior') {
-    camera.position.set(68, 34, 136);
-    controls.target.set(0, 10, 56);
+    startCameraTransition(new THREE.Vector3(62, 34, 148), new THREE.Vector3(0, 10, 56), 650);
   } else if (preset === 'top') {
-    camera.position.set(0, 175, 0);
-    controls.target.set(0, 0, -0.1);
+    startCameraTransition(new THREE.Vector3(0, 180, 0), new THREE.Vector3(0, 0, -0.1), 650);
   } else if (preset === 'homeplate') {
-    camera.position.set(0, 11, 66);
-    controls.target.set(0, 2, -25);
+    startCameraTransition(new THREE.Vector3(0, 11, 66), new THREE.Vector3(0, 2, -25), 650);
   } else if (preset === 'outfield') {
-    camera.position.set(0, 18, -74);
-    controls.target.set(0, 10, 48);
+    startCameraTransition(new THREE.Vector3(22, 26, -88), new THREE.Vector3(0, 10, 42), 650);
   }
-  controls.update();
 }
 
 // ============================================================================
-// 6. INTERACCIÓN DE PUNTERO Y TECLADO (RAYCAST OPTIMIZADO)
+// 6. INTERACCIÓN DE PUNTERO Y TECLADO
 // ============================================================================
 function pickSeatAtPointer(clientX, clientY) {
   if (!containerRef.value || !camera || !seatShellMesh) return null;
@@ -1011,6 +1358,10 @@ function pickSeatAtPointer(clientX, clientY) {
 }
 
 function onPointerDown(e) {
+  if (cameraTransition && controls) {
+    cameraTransition = null;
+    controls.enableDamping = true;
+  }
   pointerMoved = false;
   dragStart = { x: e.clientX, y: e.clientY };
   if (isSeated360.value) {
@@ -1035,7 +1386,6 @@ function onPointerMove(e) {
     return;
   }
 
-  // No raycastear mientras OrbitControls arrastra la cámara
   if (e.buttons !== 0) {
     if (hoveredSeat.value) hoveredSeat.value = null;
     return;
@@ -1071,6 +1421,10 @@ function onPointerUp(e) {
 }
 
 function onWheel(e) {
+  if (cameraTransition && controls) {
+    cameraTransition = null;
+    controls.enableDamping = true;
+  }
   if (!isSeated360.value || !camera) return;
   e.preventDefault();
   firstPersonFov.value = Math.min(88, Math.max(36, firstPersonFov.value + e.deltaY * 0.03));
@@ -1099,7 +1453,7 @@ function onKeyDown(e) {
 }
 
 // ============================================================================
-// 7. INICIALIZACIÓN THREE.JS + RESIZE OBSERVER
+// 7. INICIALIZACIÓN THREE.JS
 // ============================================================================
 function handleResize() {
   if (!containerRef.value || !renderer || !camera) return;
@@ -1117,10 +1471,10 @@ function initThreeScene() {
 
   scene = new THREE.Scene();
   scene.background = new THREE.Color(SOBERANIA_EVENTS[props.eventType]?.skyColor || '#070b14');
-  scene.fog = new THREE.FogExp2('#070b14', 0.0018);
+  scene.fog = new THREE.FogExp2('#070b14', 0.0017);
 
-  camera = new THREE.PerspectiveCamera(48, aspect, 0.25, 520);
-  camera.position.set(0, 74, 128);
+  camera = new THREE.PerspectiveCamera(48, aspect, 0.25, 540);
+  camera.position.set(0, 74, 134);
 
   renderer = new THREE.WebGLRenderer({
     antialias: true,
@@ -1140,8 +1494,8 @@ function initThreeScene() {
   controls.enableDamping = true;
   controls.dampingFactor = 0.07;
   controls.maxPolarAngle = Math.PI / 2 - 0.025;
-  controls.minDistance = 8;
-  controls.maxDistance = 240;
+  controls.minDistance = 4;
+  controls.maxDistance = 250;
   controls.target.set(0, 6, 4);
 
   ambientLight = new THREE.AmbientLight('#cbd5e1', 0.95);
@@ -1169,17 +1523,36 @@ function initThreeScene() {
   buildEventOverlay();
   buildInstancedSeats();
 
+  if (props.highlightedSectorId) {
+    focusOnSector(props.highlightedSectorId);
+  }
+
   resizeObserver = new ResizeObserver(() => handleResize());
   resizeObserver.observe(container);
 
-  const animate = () => {
+  const animate = (now) => {
     animFrameId = requestAnimationFrame(animate);
-    if (controls && controls.enabled) {
+
+    if (cameraTransition && controls && controls.enabled) {
+      const elapsed = now - cameraTransition.startTime;
+      const t = Math.min(1, elapsed / cameraTransition.duration);
+      const ease = 1 - Math.pow(1 - t, 3);
+
+      camera.position.lerpVectors(cameraTransition.startPos, cameraTransition.endPos, ease);
+      controls.target.lerpVectors(cameraTransition.startTarget, cameraTransition.endTarget, ease);
+      controls.update();
+
+      if (t >= 1) {
+        cameraTransition = null;
+        controls.enableDamping = true;
+      }
+    } else if (controls && controls.enabled) {
       controls.update();
     }
+
     renderer.render(scene, camera);
   };
-  animate();
+  animFrameId = requestAnimationFrame(animate);
 }
 
 watch(
@@ -1194,7 +1567,18 @@ watch(
   }
 );
 
-watch(() => props.highlightedSectorId, updateSeatColors);
+watch(
+  () => [props.highlightedSectorId, props.focusNonce],
+  ([sectorId]) => {
+    updateSeatColors();
+    if (sectorId) {
+      focusOnSector(sectorId);
+    } else if (!isSeated360.value) {
+      preSeatCameraState = null;
+      setCameraViewPreset('panoramic');
+    }
+  }
+);
 
 watch(
   () => props.seats,
@@ -1287,35 +1671,82 @@ onBeforeUnmount(() => {
         <strong class="text-white">#{{ hoveredSeat.number }}</strong>
         <span class="ml-1.5 text-slate-400">(Elev. {{ hoveredSeat.y }}m)</span>
       </div>
-      <div class="text-[10px] text-emerald-400 mt-0.5">
+      <div v-if="hoveredSeat.blocked" class="text-[10px] text-amber-400 font-semibold mt-0.5">
+        ⚠ Visibilidad obstruida por escenario
+      </div>
+      <div v-else class="text-[10px] text-emerald-400 mt-0.5">
         Clic para entrar en vista 360° desde esta butaca
       </div>
     </div>
 
-    <!-- HUD Superior Izquierdo -->
-    <div class="absolute top-4 left-4 z-20 flex flex-wrap items-center gap-2 bg-slate-950/85 border border-slate-700/80 backdrop-blur-md px-3.5 py-2 rounded-xl text-xs text-slate-200 shadow-xl">
-      <span
-        :class="[
-          'w-2.5 h-2.5 rounded-full',
-          isSeated360 ? 'bg-emerald-400 animate-pulse' : 'bg-[#D4AF37]'
-        ]"
-      ></span>
-      <template v-if="isSeated360">
-        <span>
-          Vista 360° en <strong class="text-emerald-400">{{ selectedSeat.sectorName }}</strong>
-          • Fila <strong>{{ selectedSeat.row }}</strong> • Silla <strong>#{{ selectedSeat.number }}</strong>
-        </span>
-      </template>
-      <template v-else>
-        <span>
-          <strong>Estadio Nacional Soberanía</strong> • {{ seats.length.toLocaleString() }} butacas 3D mapeadas
-        </span>
-      </template>
+    <!-- HUD Superior Izquierdo con Flecha Atrás -->
+    <div class="absolute top-4 left-4 z-20 flex flex-wrap items-center gap-2.5">
+      <button
+        v-if="isSeated360"
+        type="button"
+        @click="exitSeat360"
+        title="Regresar a la vista de gradería (Esc)"
+        class="group flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#D4AF37] hover:bg-[#E8CC75] text-[#090a0d] font-bold text-xs shadow-xl transition-all cursor-pointer"
+      >
+        <svg
+          class="w-4 h-4 transition-transform group-hover:-translate-x-0.5"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M19 12H5" />
+          <path d="m12 19-7-7 7-7" />
+        </svg>
+        <span>Regresar</span>
+      </button>
+
+      <div class="flex flex-wrap items-center gap-2 bg-slate-950/85 border border-slate-700/80 backdrop-blur-md px-3.5 py-2 rounded-xl text-xs text-slate-200 shadow-xl">
+        <span
+          :class="[
+            'w-2.5 h-2.5 rounded-full',
+            isSeated360 ? 'bg-emerald-400 animate-pulse' : highlightedSectorId ? 'bg-amber-400 animate-pulse' : 'bg-[#D4AF37]'
+          ]"
+        ></span>
+        <template v-if="isSeated360">
+          <span>
+            Vista 360° en <strong class="text-emerald-400">{{ selectedSeat.sectorName }}</strong>
+            • Fila <strong>{{ selectedSeat.row }}</strong> • Silla <strong>#{{ selectedSeat.number }}</strong>
+          </span>
+        </template>
+        <template v-else-if="highlightedSectorId">
+          <span>
+            Área enfocada: <strong class="text-amber-300">{{ highlightedSectorId }}</strong> • Selecciona cualquier butaca dorada
+          </span>
+          <button
+            type="button"
+            @click="emit('clear-sector')"
+            class="ml-1.5 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-amber-300 border border-amber-400/30 transition cursor-pointer"
+          >
+            Ver todo
+          </button>
+        </template>
+        <template v-else>
+          <span>
+            <strong>Estadio Nacional Soberanía</strong> • {{ seats.length.toLocaleString() }} butacas 3D mapeadas
+          </span>
+        </template>
+      </div>
     </div>
 
     <!-- Barra Inferior de Cámaras -->
     <div class="absolute bottom-4 left-4 z-20 flex flex-wrap items-center gap-1.5 bg-slate-950/85 border border-slate-700/80 backdrop-blur-md p-1.5 rounded-xl text-xs text-slate-200 shadow-xl">
       <template v-if="isSeated360">
+        <button
+          type="button"
+          @click="exitSeat360"
+          class="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#D4AF37] hover:bg-[#E8CC75] text-black font-bold transition cursor-pointer"
+        >
+          <span>←</span>
+          <span>Regresar al Área</span>
+        </button>
         <span class="px-2 py-1 text-emerald-400 font-semibold border-r border-slate-800">
           👁 Vista Real 360°
         </span>
@@ -1346,13 +1777,6 @@ onBeforeUnmount(() => {
           class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 transition cursor-pointer"
         >
           Gradas Atrás ↻
-        </button>
-        <button
-          type="button"
-          @click="exitSeat360"
-          class="ml-1 px-3 py-1 rounded-lg bg-[#D4AF37] hover:bg-[#E6C55A] text-black font-bold transition cursor-pointer"
-        >
-          ↑ Salir al Estadio
         </button>
       </template>
 

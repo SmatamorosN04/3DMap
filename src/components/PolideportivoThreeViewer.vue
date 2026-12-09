@@ -17,6 +17,7 @@ const props = defineProps({
   eventType: { type: String, default: 'basketball' },
   selectedSeat: { type: Object, default: null },
   highlightedSectorId: { type: String, default: '' },
+  focusNonce: { type: Number, default: 0 },
   showRoofTrusses: { type: Boolean, default: true },
   stadiumLightsOn: { type: Boolean, default: true },
   wallColor: { type: String, default: '#0c1526' }
@@ -48,6 +49,9 @@ let mainSpotlights = [];
 let seatShellMesh = null;
 let seatFrameMesh = null;
 let hiddenSeatIndex = -1;
+
+let cameraTransition = null;
+let preSeatCameraState = null;
 
 const raycaster = new THREE.Raycaster();
 const pointerNdc = new THREE.Vector2();
@@ -83,6 +87,100 @@ function disposeGroup(group) {
       }
     }
   });
+}
+
+// ============================================================================
+// TRANSICIÓN DE CÁMARA Y ZOOM HACIA EL ÁREA SELECCIONADA
+// ============================================================================
+function startCameraTransition(endPos, endTarget, durationMs = 680) {
+  if (!camera || !controls) return;
+  controls.enableDamping = false;
+  cameraTransition = {
+    startPos: camera.position.clone(),
+    endPos: endPos.clone(),
+    startTarget: controls.target.clone(),
+    endTarget: endTarget.clone(),
+    startTime: performance.now(),
+    duration: durationMs
+  };
+}
+
+function focusOnSector(sectorId) {
+  if (!sectorId || !camera || !controls) return;
+
+  const rawSeats = toRaw(props.seats);
+  const sectorSeats = rawSeats.filter((s) => s.sectorId === sectorId);
+  if (sectorSeats.length === 0) return;
+
+  if (cameraMode.value === 'seat360') {
+    restoreHiddenSeat();
+    cameraMode.value = 'orbit';
+    camera.fov = 50;
+    camera.updateProjectionMatrix();
+    controls.enabled = true;
+    preSeatCameraState = null;
+    if (props.selectedSeat) {
+      emit('exit-seat-view');
+    }
+  }
+
+  let sumX = 0;
+  let sumY = 0;
+  let sumZ = 0;
+  let sumFx = 0;
+  let sumFz = 0;
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  for (let i = 0; i < sectorSeats.length; i++) {
+    const s = sectorSeats[i];
+    sumX += s.x;
+    sumY += s.y;
+    sumZ += s.z;
+    sumFx += Math.sin(s.yaw);
+    sumFz += Math.cos(s.yaw);
+    if (s.y < minY) minY = s.y;
+    if (s.y > maxY) maxY = s.y;
+  }
+
+  const count = sectorSeats.length;
+  const cx = sumX / count;
+  const cy = sumY / count;
+  const cz = sumZ / count;
+
+  const fLen = Math.hypot(sumFx, sumFz) || 1;
+  const fx = sumFx / fLen;
+  const fz = sumFz / fLen;
+
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  for (let i = 0; i < sectorSeats.length; i++) {
+    const s = sectorSeats[i];
+    const lat = (s.x - cx) * -fz + (s.z - cz) * fx;
+    if (lat < minLat) minLat = lat;
+    if (lat > maxLat) maxLat = lat;
+  }
+
+  const lateralSpan = Math.max(4.5, maxLat - minLat);
+  const verticalSpan = Math.max(2.8, maxY - minY);
+
+  const fovRad = THREE.MathUtils.degToRad(50);
+  const aspect = camera.aspect || 1.6;
+  const fitWidthDist = (lateralSpan * 0.5) / (Math.tan(fovRad * 0.5) * aspect);
+  const fitHeightDist = (verticalSpan * 0.5) / Math.tan(fovRad * 0.5);
+
+  const zoomDist = Math.min(18.5, Math.max(8.5, Math.max(fitWidthDist, fitHeightDist) * 1.38 + 2.5));
+  const elevOffset = Math.max(2.0, Math.min(4.8, zoomDist * 0.32));
+
+  const endTarget = new THREE.Vector3(cx, cy + 0.35, cz);
+  const camY = Math.min(18.0, Math.max(2.4, endTarget.y + elevOffset));
+  const endPos = new THREE.Vector3(
+    cx + fx * zoomDist,
+    camY,
+    cz + fz * zoomDist
+  );
+
+  startCameraTransition(endPos, endTarget, 680);
 }
 
 // ============================================================================
@@ -560,6 +658,15 @@ function restoreHiddenSeat() {
 
 function enterSeat360(seat) {
   if (!seat || !camera || !controls) return;
+
+  if (cameraMode.value === 'orbit') {
+    preSeatCameraState = {
+      pos: camera.position.clone(),
+      target: controls.target.clone()
+    };
+  }
+
+  cameraTransition = null;
   cameraMode.value = 'seat360';
   controls.enabled = false;
   hoveredSeat.value = null;
@@ -601,10 +708,18 @@ function exitSeat360() {
   if (!camera || !controls) return;
   camera.fov = 50;
   camera.updateProjectionMatrix();
-  camera.position.set(0, 35, 46);
-  controls.target.set(0, 3, 0);
   controls.enabled = true;
-  controls.update();
+
+  if (preSeatCameraState) {
+    const saved = preSeatCameraState;
+    preSeatCameraState = null;
+    startCameraTransition(saved.pos, saved.target, 550);
+  } else if (props.highlightedSectorId) {
+    focusOnSector(props.highlightedSectorId);
+  } else {
+    startCameraTransition(new THREE.Vector3(0, 35, 46), new THREE.Vector3(0, 3, 0), 600);
+  }
+
   emit('exit-seat-view');
 }
 
@@ -642,23 +757,21 @@ function lookPreset(dir) {
 }
 
 function setCameraViewPreset(preset) {
-  if (isSeated360.value) exitSeat360();
+  if (isSeated360.value) {
+    preSeatCameraState = null;
+    exitSeat360();
+  }
   if (!camera || !controls) return;
 
   if (preset === 'aerial') {
-    camera.position.set(0, 35, 46);
-    controls.target.set(0, 3, 0);
+    startCameraTransition(new THREE.Vector3(0, 35, 46), new THREE.Vector3(0, 3, 0), 620);
   } else if (preset === 'top') {
-    camera.position.set(0, 68, 0.1);
-    controls.target.set(0, 0, 0);
+    startCameraTransition(new THREE.Vector3(0, 68, 0.1), new THREE.Vector3(0, 0, 0), 620);
   } else if (preset === 'courtside') {
-    camera.position.set(-14, 3.2, 11.5);
-    controls.target.set(4, 2.5, -2);
+    startCameraTransition(new THREE.Vector3(-14, 3.2, 11.5), new THREE.Vector3(4, 2.5, -2), 620);
   } else if (preset === 'upper') {
-    camera.position.set(0, 16.5, 35);
-    controls.target.set(0, 1.5, 0);
+    startCameraTransition(new THREE.Vector3(0, 16.5, 35), new THREE.Vector3(0, 1.5, 0), 620);
   }
-  controls.update();
 }
 
 // ============================================================================
@@ -681,6 +794,10 @@ function pickSeatAtPointer(clientX, clientY) {
 }
 
 function onPointerDown(e) {
+  if (cameraTransition && controls) {
+    cameraTransition = null;
+    controls.enableDamping = true;
+  }
   pointerMoved = false;
   dragStart = { x: e.clientX, y: e.clientY };
   if (isSeated360.value) {
@@ -741,6 +858,10 @@ function onPointerUp(e) {
 }
 
 function onWheel(e) {
+  if (cameraTransition && controls) {
+    cameraTransition = null;
+    controls.enableDamping = true;
+  }
   if (!isSeated360.value || !camera) return;
   e.preventDefault();
   firstPersonFov.value = Math.min(88, Math.max(36, firstPersonFov.value + e.deltaY * 0.03));
@@ -837,17 +958,36 @@ function initThreeScene() {
   buildEventCenterpiece();
   buildInstancedSeats();
 
+  if (props.highlightedSectorId) {
+    focusOnSector(props.highlightedSectorId);
+  }
+
   resizeObserver = new ResizeObserver(() => handleResize());
   resizeObserver.observe(container);
 
-  const animate = () => {
+  const animate = (now) => {
     animFrameId = requestAnimationFrame(animate);
-    if (controls && controls.enabled) {
+
+    if (cameraTransition && controls && controls.enabled) {
+      const elapsed = now - cameraTransition.startTime;
+      const t = Math.min(1, elapsed / cameraTransition.duration);
+      const ease = 1 - Math.pow(1 - t, 3);
+
+      camera.position.lerpVectors(cameraTransition.startPos, cameraTransition.endPos, ease);
+      controls.target.lerpVectors(cameraTransition.startTarget, cameraTransition.endTarget, ease);
+      controls.update();
+
+      if (t >= 1) {
+        cameraTransition = null;
+        controls.enableDamping = true;
+      }
+    } else if (controls && controls.enabled) {
       controls.update();
     }
+
     renderer.render(scene, camera);
   };
-  animate();
+  animFrameId = requestAnimationFrame(animate);
 }
 
 watch(
@@ -862,7 +1002,18 @@ watch(
   }
 );
 
-watch(() => props.highlightedSectorId, updateSeatColors);
+watch(
+  () => [props.highlightedSectorId, props.focusNonce],
+  ([sectorId], [prevSectorId]) => {
+    updateSeatColors();
+    if (sectorId) {
+      focusOnSector(sectorId);
+    } else if (prevSectorId && !isSeated360.value) {
+      preSeatCameraState = null;
+      setCameraViewPreset('aerial');
+    }
+  }
+);
 
 watch(
   () => props.seats,

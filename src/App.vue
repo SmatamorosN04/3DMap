@@ -5,7 +5,6 @@ import EstadioSoberaniaThreeViewer from './components/EstadioSoberaniaThreeViewe
 import { EVENT_CONFIGS, buildPolideportivoModel } from './data/polideportivoAlexisArguello.js';
 import * as soberaniaModule from './data/estadioSoberania.js';
 
-// Resuelve dinámicamente el constructor y eventos de estadioSoberania.js
 const SOBERANIA_EVENTS = soberaniaModule.SOBERANIA_EVENTS || {};
 const buildSoberaniaFn =
   soberaniaModule.buildEstadioSoberaniaModel ||
@@ -13,19 +12,29 @@ const buildSoberaniaFn =
   Object.values(soberaniaModule).find((fn) => typeof fn === 'function');
 
 // ============================================================================
-// ESTADO DE CARTOGRAFÍA Y RECINTOS (Con markRaw para máximo rendimiento 3D)
+// ESTADO DE CARTOGRAFÍA Y RECINTOS
 // ============================================================================
 const activeVenue = ref('soberania'); // 'soberania' | 'polideportivo'
 const soberaniaEventType = ref('baseball');
 const poliEventType = ref('basketball');
 
 const soberaniaModel = shallowRef(
-  markRaw(buildSoberaniaFn ? buildSoberaniaFn(soberaniaEventType.value) : { seats: [], tierBlocks: [], sectors: [] })
+  markRaw(
+    buildSoberaniaFn
+      ? buildSoberaniaFn(soberaniaEventType.value)
+      : { seats: [], tierBlocks: [], structuralWalls: [], sectors: [] }
+  )
 );
 const poliModel = shallowRef(markRaw(buildPolideportivoModel(poliEventType.value)));
 
 const selectedSeat = ref(null);
 const highlightedSectorId = ref('');
+const sectorFocusNonce = ref(0);
+
+// Estado del menú interno dentro del mapa
+const isHudOpen = ref(true);
+const activeHudTab = ref('areas'); // 'areas' | 'event' | 'layers'
+const sectorSearch = ref('');
 
 // Capas arquitectónicas por recinto
 const showGrandstandRoof = ref(true);
@@ -65,12 +74,21 @@ const currentVenueMeta = computed(() => {
   };
 });
 
+const filteredSectors = computed(() => {
+  const q = sectorSearch.value.trim().toLowerCase();
+  if (!q) return currentVenueMeta.value.sectors;
+  return currentVenueMeta.value.sectors.filter(
+    (s) => s.name.toLowerCase().includes(q) || s.id.toLowerCase().includes(q)
+  );
+});
+
 const hasActiveSelection = computed(() => Boolean(selectedSeat.value || highlightedSectorId.value));
 
 function switchVenue(venueId) {
   if (activeVenue.value === venueId) return;
   selectedSeat.value = null;
   highlightedSectorId.value = '';
+  sectorSearch.value = '';
   activeVenue.value = venueId;
 }
 
@@ -87,6 +105,16 @@ function selectEvent(eventId) {
   }
 }
 
+function selectSectorFocus(sectorId) {
+  highlightedSectorId.value = sectorId;
+  sectorFocusNonce.value++;
+}
+
+function clearSectorFocus() {
+  highlightedSectorId.value = '';
+  sectorFocusNonce.value++;
+}
+
 function handleSelectSeat(seat) {
   selectedSeat.value = seat;
 }
@@ -99,6 +127,7 @@ function clearAllSelections() {
   if (!hasActiveSelection.value) return;
   selectedSeat.value = null;
   highlightedSectorId.value = '';
+  sectorFocusNonce.value++;
 }
 
 function scrollToMapper() {
@@ -109,7 +138,7 @@ function scrollToMapper() {
 }
 
 // ============================================================================
-// ANIMACIÓN DE LÍNEAS CONECTÁNDOSE EN EL HERO (Con auto-pausa fuera de pantalla)
+// ANIMACIÓN DE LÍNEAS CONECTÁNDOSE EN EL HERO
 // ============================================================================
 const heroSectionRef = ref(null);
 const heroCanvasRef = ref(null);
@@ -169,7 +198,6 @@ function initHeroNetworkCanvas() {
 
     ctx.clearRect(0, 0, width, height);
 
-    // Retícula topográfica sutil de fondo
     ctx.strokeStyle = 'rgba(212, 175, 55, 0.045)';
     ctx.lineWidth = 1;
     const gridStep = 90;
@@ -180,7 +208,6 @@ function initHeroNetworkCanvas() {
       ctx.stroke();
     }
 
-    // Actualizar posiciones
     for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i];
       n.x += n.vx;
@@ -190,7 +217,6 @@ function initHeroNetworkCanvas() {
       if (n.y < 0 || n.y > height) n.vy *= -1;
     }
 
-    // Dibujar conexiones entre nodos cercanos
     const maxDist = 155;
     for (let i = 0; i < nodes.length; i++) {
       const a = nodes[i];
@@ -214,7 +240,6 @@ function initHeroNetworkCanvas() {
         }
       }
 
-      // Conexión interactiva con el puntero
       if (pointer.active) {
         const pdx = a.x - pointer.x;
         const pdy = a.y - pointer.y;
@@ -230,7 +255,6 @@ function initHeroNetworkCanvas() {
         }
       }
 
-      // Nodo
       ctx.fillStyle = a.isGold ? 'rgba(232, 204, 117, 0.85)' : 'rgba(243, 239, 230, 0.45)';
       ctx.beginPath();
       ctx.arc(a.x, a.y, a.radius, 0, Math.PI * 2);
@@ -275,16 +299,14 @@ watch(activeVenue, () => {
 <template>
   <div class="min-h-screen bg-obsidian text-alabaster font-sans selection:bg-gold/30 selection:text-gold-bright">
     <!-- ===================================================================== -->
-    <!-- HEADER SOBREPUESTO CON SOMBRA DORADA Y ENFOQUE EN MAPEO ESPACIAL       -->
+    <!-- HEADER SOBREPUESTO CON SOMBRA DORADA                                  -->
     <!-- ===================================================================== -->
     <header class="fixed top-4 inset-x-0 z-50 px-4 sm:px-8 pointer-events-none">
       <nav
         class="pointer-events-auto mx-auto max-w-7xl flex flex-wrap items-center justify-between gap-4 px-5 py-3 rounded-2xl bg-obsidian-glass backdrop-blur-xl border border-gold/35 shadow-gold-ambient"
       >
-        <!-- Identidad de Mapeo -->
         <div class="flex items-center gap-3.5">
           <div class="relative w-10 h-10 rounded-xl bg-carbon border border-gold/45 flex items-center justify-center shadow-inner">
-            <!-- Retícula arquitectónica SVG -->
             <svg class="w-5 h-5 text-gold-bright" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
               <circle cx="12" cy="12" r="8.5" stroke-dasharray="3 2" />
               <circle cx="12" cy="12" r="3.5" />
@@ -300,17 +322,18 @@ watch(activeVenue, () => {
           <div>
             <div class="flex items-center gap-2">
               <span class="font-display font-bold tracking-wider text-sm sm:text-base text-alabaster uppercase">
-                Esquizo<span class="text-gold-bright">MAP</span> 3D
+                AURA<span class="text-gold-bright">MAP</span> 3D
               </span>
               <span class="hidden sm:inline-block font-mono text-[10px] tracking-widest px-2 py-0.5 rounded bg-gold/10 text-gold-bright border border-gold/25">
                 CARTOGRAFÍA ESPACIAL
               </span>
             </div>
-            
+            <div class="font-mono text-[11px] text-sand-muted tracking-wide">
+              {{ currentVenueMeta.coords }} • <span class="text-gold/90">{{ currentVenueMeta.code }}</span>
+            </div>
           </div>
         </div>
 
-        <!-- Selector Central de Recintos -->
         <div class="flex items-center gap-2 bg-obsidian/80 p-1.5 rounded-xl border border-alabaster/10">
           <button
             type="button"
@@ -334,7 +357,6 @@ watch(activeVenue, () => {
           </button>
         </div>
 
-        <!-- Acciones Rápidas de Telemetría (Demuestra estados Activo / Hover / Inactivo) -->
         <div class="hidden md:flex items-center gap-2.5">
           <button
             type="button"
@@ -359,27 +381,23 @@ watch(activeVenue, () => {
     </header>
 
     <!-- ===================================================================== -->
-    <!-- HERO VANGUARDISTA CON ANIMACIÓN DE LÍNEAS CONECTADAS (SIN CARDS)      -->
+    <!-- HERO VANGUARDISTA CON ANIMACIÓN DE LÍNEAS CONECTADAS                  -->
     <!-- ===================================================================== -->
     <section
       ref="heroSectionRef"
       class="relative min-h-[78vh] flex items-center justify-center overflow-hidden pt-32 pb-20 px-6 border-b border-gold/15"
     >
-      <!-- Canvas de nodos y líneas conectándose -->
       <canvas ref="heroCanvasRef" class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
-
-      <!-- Viñeta radial sutil obsidiana + halo dorado superior -->
       <div class="hero-vignette absolute inset-0 pointer-events-none"></div>
 
-      <!-- Contenido Editorial Puro (Solo Textos y Acciones) -->
       <div class="relative z-10 max-w-5xl mx-auto text-center">
         <p class="font-mono text-xs sm:text-sm tracking-[0.28em] uppercase text-gold-bright mb-6">
-          GEMELO DIGITAL DE PRECISIÓN 
+          GEMELO DIGITAL DE PRECISIÓN • PERSPECTIVA OCULAR 360°
         </p>
 
         <h1 class="font-display font-extrabold text-4xl sm:text-6xl lg:text-7xl tracking-tight leading-[1.06] text-alabaster uppercase">
           CADA BUTACA,
-          <span class="block  bg-clip-text bg-linear-to-r from-alabaster via-gold-bright to-gold">
+          <span class="block text-white bg-clip-text bg-linear-to-r from-alabaster via-gold-bright to-gold">
             SU PROPIO HORIZONTE.
           </span>
         </h1>
@@ -388,7 +406,6 @@ watch(activeVenue, () => {
           Audita ángulos de visión reales, elevación exacta y líneas de despeje en los recintos emblemáticos de Managua antes de reservar o configurar tu evento.
         </p>
 
-        <!-- Especificaciones en texto limpio separado por líneas doradas (sin cards) -->
         <div class="mt-9 flex flex-wrap items-center justify-center gap-y-3 text-xs sm:text-sm font-mono tracking-wider text-alabaster/90">
           <span class="px-4">ESCALA ARQUITECTÓNICA 1:1</span>
           <span class="h-4 w-px bg-gold/40"></span>
@@ -397,7 +414,6 @@ watch(activeVenue, () => {
           <span class="px-4">ROTACIÓN LIBRE 360°</span>
         </div>
 
-        <!-- Botones Principales del Hero -->
         <div class="mt-11 flex flex-wrap items-center justify-center gap-4">
           <button
             type="button"
@@ -419,180 +435,26 @@ watch(activeVenue, () => {
     </section>
 
     <!-- ===================================================================== -->
-    <!-- ESPACIO DE TRABAJO DEL SIMULADOR 3D                                   -->
+    <!-- ESPACIO DE TRABAJO DEL SIMULADOR 3D (SIN MENÚS EXTERNOS ARRIBA)       -->
     <!-- ===================================================================== -->
-    <main id="spatial-mapper-stage" class="mx-auto max-w-7xl px-4 sm:px-8 pt-10 pb-20 space-y-6">
-      <!-- Barra Superior de Control Cartográfico -->
-      <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-5 border-b border-alabaster/10">
-        <div>
-          <div class="flex items-center gap-2.5">
-            <span class="font-mono text-xs text-gold-bright tracking-widest">{{ currentVenueMeta.code }}</span>
-            <span class="w-1.5 h-1.5 rounded-full bg-gold"></span>
-            <span class="font-mono text-xs text-sand-muted">{{ currentVenueMeta.capacityText }}</span>
-          </div>
-          <h2 class="font-display text-2xl sm:text-3xl font-bold text-alabaster mt-1">
-            {{ currentVenueMeta.name }}
-          </h2>
-        </div>
-
-        <!-- Selector de Configuración de Evento -->
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="font-mono text-[11px] uppercase tracking-widest text-sand-muted mr-1">
-            Escenario:
-          </span>
-          <button
-            v-for="ev in currentVenueMeta.events"
-            :key="ev.id"
-            type="button"
-            @click="selectEvent(ev.id)"
-            :class="[
-              'btn-vanguard px-3.5 py-2 rounded-xl text-xs font-semibold',
-              currentVenueMeta.activeEvent === ev.id ? 'btn-state-active' : 'btn-state-idle'
-            ]"
-          >
-            {{ ev.name }}
-          </button>
-        </div>
-      </div>
-
-      <!-- Controles de Sector, Capas y Telemetría de Asiento -->
-      <div class="flex flex-wrap items-center justify-between gap-4 bg-carbon/90 px-4 py-3.5 rounded-2xl border border-gold/20">
-        <!-- Filtro de Sector -->
-        <div class="flex flex-wrap items-center gap-3">
-          <label for="sector-filter" class="font-mono text-xs uppercase tracking-wider text-gold-bright">
-            Sector:
-          </label>
-          <select
-            id="sector-filter"
-            v-model="highlightedSectorId"
-            class="bg-obsidian text-alabaster text-xs font-medium px-3.5 py-2 rounded-xl border border-alabaster/15 focus:border-gold focus:outline-none cursor-pointer"
-          >
-            <option value="">Todos los sectores visibles</option>
-            <option v-for="sec in currentVenueMeta.sectors" :key="sec.id" :value="sec.id">
-              {{ sec.name }} ({{ sec.activeSeats }} disp.)
-            </option>
-          </select>
-
-          <button
-            type="button"
-            :disabled="!highlightedSectorId"
-            @click="highlightedSectorId = ''"
-            :class="[
-              'btn-vanguard px-3 py-2 rounded-xl text-xs font-mono',
-              highlightedSectorId ? 'btn-state-idle' : 'btn-state-disabled'
-            ]"
-          >
-            Quitar Filtro
-          </button>
-        </div>
-
-        <!-- Toggles de Capas Arquitectónicas -->
-        <div class="flex flex-wrap items-center gap-2.5">
-          <template v-if="activeVenue === 'soberania'">
-            <button
-              type="button"
-              @click="showGrandstandRoof = !showGrandstandRoof"
-              :class="[
-                'btn-vanguard px-3 py-1.5 rounded-lg text-xs font-medium',
-                showGrandstandRoof ? 'btn-state-active' : 'btn-state-idle'
-              ]"
-            >
-              Cubierta Voladiza
-            </button>
-            <button
-              type="button"
-              @click="showExteriorEnvironment = !showExteriorEnvironment"
-              :class="[
-                'btn-vanguard px-3 py-1.5 rounded-lg text-xs font-medium',
-                showExteriorEnvironment ? 'btn-state-active' : 'btn-state-idle'
-              ]"
-            >
-              Entorno Exterior
-            </button>
-          </template>
-
-          <template v-else>
-            <button
-              type="button"
-              @click="showRoofTrusses = !showRoofTrusses"
-              :class="[
-                'btn-vanguard px-3 py-1.5 rounded-lg text-xs font-medium',
-                showRoofTrusses ? 'btn-state-active' : 'btn-state-idle'
-              ]"
-            >
-              Cerchas de Techo
-            </button>
-            <div class="flex items-center gap-1.5 pl-2 border-l border-alabaster/10">
-              <button
-                v-for="sw in wallSwatches"
-                :key="sw.value"
-                type="button"
-                :title="sw.label"
-                @click="poliWallColor = sw.value"
-                :class="[
-                  'w-6 h-6 rounded-full border transition-transform cursor-pointer',
-                  poliWallColor === sw.value
-                    ? 'border-gold-bright scale-110 ring-2 ring-gold/40'
-                    : 'border-alabaster/25 opacity-70 hover:opacity-100'
-                ]"
-                :style="{ backgroundColor: sw.value }"
-              ></button>
-            </div>
-          </template>
-
-          <button
-            type="button"
-            @click="stadiumLightsOn = !stadiumLightsOn"
-            :class="[
-              'btn-vanguard px-3 py-1.5 rounded-lg text-xs font-medium',
-              stadiumLightsOn ? 'btn-state-active' : 'btn-state-idle'
-            ]"
-          >
-            Luminarias {{ stadiumLightsOn ? 'ON' : 'OFF' }}
-          </button>
-        </div>
-      </div>
-
-      <!-- Banda de Telemetría cuando hay una butaca seleccionada -->
-      <div
-        v-if="selectedSeat"
-        class="flex flex-wrap items-center justify-between gap-4 px-5 py-3 rounded-2xl bg-gradient-to-r from-gold/15 via-carbon to-carbon border border-gold/45"
-      >
-        <div class="flex flex-wrap items-center gap-4 text-xs sm:text-sm">
-          <span class="font-mono text-xs uppercase tracking-widest text-gold-bright font-bold">
-            ● POSICIÓN ACTIVA
-          </span>
-          <span class="text-alabaster font-semibold">{{ selectedSeat.sectorName }}</span>
-          <span class="font-mono text-sand-muted">
-            FILA <strong class="text-alabaster">{{ selectedSeat.row }}</strong> • ASIENTO
-            <strong class="text-alabaster">#{{ selectedSeat.number }}</strong> • ELEVACIÓN
-            <strong class="text-gold-bright">{{ selectedSeat.y }}m</strong>
-          </span>
-        </div>
-
-        <button
-          type="button"
-          @click="handleExitSeatView"
-          class="btn-vanguard btn-state-active px-4 py-1.5 rounded-xl text-xs font-bold uppercase tracking-wider"
-        >
-          Salir de Vista 360°
-        </button>
-      </div>
-
-      <!-- Contenedor del Visor 3D -->
+    <main id="spatial-mapper-stage" class="mx-auto max-w-7xl px-4 sm:px-8 pt-8 pb-16">
       <div class="relative rounded-2xl p-[1px] bg-gradient-to-b from-gold/45 via-gold/15 to-alabaster/10 shadow-gold-frame">
+        <!-- Visor 3D -->
         <EstadioSoberaniaThreeViewer
           v-if="activeVenue === 'soberania'"
           :seats="soberaniaModel.seats"
           :tier-blocks="soberaniaModel.tierBlocks"
+          :structural-walls="soberaniaModel.structuralWalls || []"
           :event-type="soberaniaEventType"
           :selected-seat="selectedSeat"
           :highlighted-sector-id="highlightedSectorId"
+          :focus-nonce="sectorFocusNonce"
           :show-grandstand-roof="showGrandstandRoof"
           :show-exterior-environment="showExteriorEnvironment"
           :stadium-lights-on="stadiumLightsOn"
           @select-seat="handleSelectSeat"
           @exit-seat-view="handleExitSeatView"
+          @clear-sector="clearSectorFocus"
         />
 
         <PolideportivoThreeViewer
@@ -603,12 +465,328 @@ watch(activeVenue, () => {
           :event-type="poliEventType"
           :selected-seat="selectedSeat"
           :highlighted-sector-id="highlightedSectorId"
+          :focus-nonce="sectorFocusNonce"
           :show-roof-trusses="showRoofTrusses"
           :stadium-lights-on="stadiumLightsOn"
           :wall-color="poliWallColor"
           @select-seat="handleSelectSeat"
           @exit-seat-view="handleExitSeatView"
+          @clear-sector="clearSectorFocus"
         />
+
+        <!-- ================================================================= -->
+        <!-- MENÚ INTERNO FLOTANTE DENTRO DEL ÁREA DE RENDERIZADO DEL MAPA      -->
+        <!-- ================================================================= -->
+        <aside
+          @pointerdown.stop
+          @pointermove.stop
+          @pointerup.stop
+          @wheel.stop
+          class="absolute top-4 right-4 z-30 flex flex-col items-end max-w-[calc(100%-2rem)]"
+        >
+          <!-- Botón / Cabecera Compacta Interna -->
+          <div class="flex items-center gap-2">
+            <button
+              v-if="highlightedSectorId && !selectedSeat"
+              type="button"
+              @click="clearSectorFocus"
+              class="px-3 py-2 rounded-xl bg-slate-950/90 hover:bg-slate-900 border border-amber-400/50 text-amber-300 text-xs font-semibold shadow-xl backdrop-blur-md transition cursor-pointer"
+            >
+              Ver todo
+            </button>
+
+            <button
+              type="button"
+              @click="isHudOpen = !isHudOpen"
+              class="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-slate-950/90 hover:bg-slate-900 border border-gold/45 text-xs font-semibold text-alabaster shadow-xl backdrop-blur-md transition cursor-pointer"
+            >
+              <span class="w-2 h-2 rounded-full bg-gold-bright"></span>
+              <span>{{ isHudOpen ? 'Ocultar Menú' : 'Áreas y Opciones' }}</span>
+              <span class="font-mono text-[10px] text-gold-bright">{{ isHudOpen ? '✕' : '☰' }}</span>
+            </button>
+          </div>
+
+          <!-- Panel Interno Desplegado sobre el Canvas -->
+          <div
+            v-if="isHudOpen"
+            class="mt-2.5 w-80 sm:w-[340px] max-h-[590px] flex flex-col rounded-2xl bg-slate-950/88 backdrop-blur-xl border border-gold/35 shadow-2xl overflow-hidden text-xs"
+          >
+            <!-- Encabezado del Recinto dentro del HUD -->
+            <div class="px-4 py-3 border-b border-alabaster/10 bg-carbon/60">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-mono text-[10px] tracking-widest text-gold-bright uppercase">
+                  {{ currentVenueMeta.code }}
+                </span>
+                <div class="flex items-center gap-1 bg-obsidian/90 p-0.5 rounded-lg border border-alabaster/10">
+                  <button
+                    type="button"
+                    @click="switchVenue('soberania')"
+                    :class="[
+                      'px-2 py-0.5 rounded text-[10px] font-semibold transition cursor-pointer',
+                      activeVenue === 'soberania'
+                        ? 'bg-gold/25 text-gold-bright border border-gold/50'
+                        : 'text-sand-muted hover:text-alabaster'
+                    ]"
+                  >
+                    Soberanía
+                  </button>
+                  <button
+                    type="button"
+                    @click="switchVenue('polideportivo')"
+                    :class="[
+                      'px-2 py-0.5 rounded text-[10px] font-semibold transition cursor-pointer',
+                      activeVenue === 'polideportivo'
+                        ? 'bg-gold/25 text-gold-bright border border-gold/50'
+                        : 'text-sand-muted hover:text-alabaster'
+                    ]"
+                  >
+                    Polideportivo
+                  </button>
+                </div>
+              </div>
+              <div class="font-display font-bold text-sm text-alabaster mt-1 truncate">
+                {{ currentVenueMeta.name }}
+              </div>
+            </div>
+
+            <!-- Tarjeta de Butaca Seleccionada (si existe) -->
+            <div
+              v-if="selectedSeat"
+              class="px-4 py-3 bg-emerald-950/50 border-b border-emerald-500/30 flex items-center justify-between gap-2"
+            >
+              <div class="min-w-0">
+                <div class="font-mono text-[10px] uppercase tracking-wider text-emerald-400 font-bold">
+                  ● Vista 360° Activa
+                </div>
+                <div class="text-alabaster font-semibold truncate mt-0.5">
+                  {{ selectedSeat.sectorName }}
+                </div>
+                <div class="font-mono text-[11px] text-slate-300">
+                  Fila <strong>{{ selectedSeat.row }}</strong> • Silla <strong>#{{ selectedSeat.number }}</strong>
+                  <span class="text-slate-400">({{ selectedSeat.y }}m)</span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                @click="handleExitSeatView"
+                class="shrink-0 px-3 py-1.5 rounded-xl bg-[#D4AF37] hover:bg-[#E8CC75] text-black font-bold text-[11px] transition cursor-pointer"
+              >
+                ← Salir
+              </button>
+            </div>
+
+            <!-- Pestañas Internas -->
+            <div class="grid grid-cols-3 border-b border-alabaster/10 bg-obsidian/70 font-mono text-[11px]">
+              <button
+                type="button"
+                @click="activeHudTab = 'areas'"
+                :class="[
+                  'py-2.5 text-center font-semibold border-b-2 transition cursor-pointer',
+                  activeHudTab === 'areas'
+                    ? 'border-gold-bright text-gold-bright bg-gold/10'
+                    : 'border-transparent text-sand-muted hover:text-alabaster'
+                ]"
+              >
+                Áreas ({{ currentVenueMeta.sectors.length }})
+              </button>
+              <button
+                type="button"
+                @click="activeHudTab = 'event'"
+                :class="[
+                  'py-2.5 text-center font-semibold border-b-2 transition cursor-pointer',
+                  activeHudTab === 'event'
+                    ? 'border-gold-bright text-gold-bright bg-gold/10'
+                    : 'border-transparent text-sand-muted hover:text-alabaster'
+                ]"
+              >
+                Escenario
+              </button>
+              <button
+                type="button"
+                @click="activeHudTab = 'layers'"
+                :class="[
+                  'py-2.5 text-center font-semibold border-b-2 transition cursor-pointer',
+                  activeHudTab === 'layers'
+                    ? 'border-gold-bright text-gold-bright bg-gold/10'
+                    : 'border-transparent text-sand-muted hover:text-alabaster'
+                ]"
+              >
+                Capas 3D
+              </button>
+            </div>
+
+            <!-- TAB 1: SELECCIÓN Y ZOOM POR ÁREAS / SECTORES -->
+            <div v-if="activeHudTab === 'areas'" class="p-3.5 flex flex-col gap-2.5 overflow-hidden">
+              <div class="flex items-center gap-2">
+                <input
+                  v-model="sectorSearch"
+                  type="text"
+                  placeholder="Buscar área o sector..."
+                  class="w-full bg-obsidian/90 text-alabaster placeholder-slate-500 text-xs px-3 py-2 rounded-xl border border-alabaster/15 focus:border-gold focus:outline-none"
+                />
+                <button
+                  v-if="highlightedSectorId"
+                  type="button"
+                  @click="clearSectorFocus"
+                  title="Volver a vista panorámica"
+                  class="shrink-0 px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 font-mono text-[11px] border border-amber-400/30 transition cursor-pointer"
+                >
+                  Reset
+                </button>
+              </div>
+
+              <div class="overflow-y-auto pr-1 space-y-1.5 max-h-[360px] hud-scrollbar">
+                <button
+                  v-for="sec in filteredSectors"
+                  :key="sec.id"
+                  type="button"
+                  @click="selectSectorFocus(sec.id)"
+                  :class="[
+                    'w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border text-left transition cursor-pointer',
+                    highlightedSectorId === sec.id
+                      ? 'bg-gold/20 border-gold-bright text-alabaster shadow-md'
+                      : 'bg-obsidian/75 hover:bg-slate-900 border-alabaster/10 text-slate-200'
+                  ]"
+                >
+                  <div class="min-w-0">
+                    <div class="font-semibold text-xs truncate">
+                      {{ sec.name }}
+                    </div>
+                    <div class="font-mono text-[10px] text-sand-muted mt-0.5">
+                      ID: {{ sec.id }}
+                    </div>
+                  </div>
+
+                  <span
+                    :class="[
+                      'shrink-0 font-mono text-[10px] px-2 py-0.5 rounded-md border',
+                      highlightedSectorId === sec.id
+                        ? 'bg-gold/25 border-gold-bright/60 text-gold-bright'
+                        : 'bg-slate-900 border-slate-700 text-slate-300'
+                    ]"
+                  >
+                    {{ sec.activeSeats }} disp.
+                  </span>
+                </button>
+
+                <div
+                  v-if="filteredSectors.length === 0"
+                  class="py-6 text-center text-sand-muted text-xs"
+                >
+                  No se encontraron áreas con "{{ sectorSearch }}".
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 2: TIPO DE EVENTO / ESCENARIO -->
+            <div v-else-if="activeHudTab === 'event'" class="p-3.5 space-y-2">
+              <div class="font-mono text-[10px] uppercase tracking-wider text-sand-muted mb-1">
+                Configuración de montaje
+              </div>
+              <button
+                v-for="ev in currentVenueMeta.events"
+                :key="ev.id"
+                type="button"
+                @click="selectEvent(ev.id)"
+                :class="[
+                  'w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl border text-xs font-semibold transition cursor-pointer',
+                  currentVenueMeta.activeEvent === ev.id
+                    ? 'bg-gold/20 border-gold-bright text-gold-bright'
+                    : 'bg-obsidian/75 hover:bg-slate-900 border-alabaster/10 text-slate-200'
+                ]"
+              >
+                <span>{{ ev.name }}</span>
+                <span v-if="currentVenueMeta.activeEvent === ev.id" class="font-mono text-[10px]">
+                  ACTIVO
+                </span>
+              </button>
+            </div>
+
+            <!-- TAB 3: CAPAS ARQUITECTÓNICAS E ILUMINACIÓN -->
+            <div v-else class="p-3.5 space-y-2.5">
+              <template v-if="activeVenue === 'soberania'">
+                <button
+                  type="button"
+                  @click="showGrandstandRoof = !showGrandstandRoof"
+                  :class="[
+                    'w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl border text-xs font-medium transition cursor-pointer',
+                    showGrandstandRoof
+                      ? 'bg-gold/20 border-gold-bright text-gold-bright'
+                      : 'bg-obsidian/75 border-alabaster/10 text-sand-muted'
+                  ]"
+                >
+                  <span>Cubierta Voladiza</span>
+                  <span class="font-mono text-[10px]">{{ showGrandstandRoof ? 'VISIBLE' : 'OCULTA' }}</span>
+                </button>
+
+                <button
+                  type="button"
+                  @click="showExteriorEnvironment = !showExteriorEnvironment"
+                  :class="[
+                    'w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl border text-xs font-medium transition cursor-pointer',
+                    showExteriorEnvironment
+                      ? 'bg-gold/20 border-gold-bright text-gold-bright'
+                      : 'bg-obsidian/75 border-alabaster/10 text-sand-muted'
+                  ]"
+                >
+                  <span>Entorno Exterior</span>
+                  <span class="font-mono text-[10px]">{{ showExteriorEnvironment ? 'VISIBLE' : 'OCULTO' }}</span>
+                </button>
+              </template>
+
+              <template v-else>
+                <button
+                  type="button"
+                  @click="showRoofTrusses = !showRoofTrusses"
+                  :class="[
+                    'w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl border text-xs font-medium transition cursor-pointer',
+                    showRoofTrusses
+                      ? 'bg-gold/20 border-gold-bright text-gold-bright'
+                      : 'bg-obsidian/75 border-alabaster/10 text-sand-muted'
+                  ]"
+                >
+                  <span>Cerchas de Techo</span>
+                  <span class="font-mono text-[10px]">{{ showRoofTrusses ? 'VISIBLES' : 'OCULTAS' }}</span>
+                </button>
+
+                <div class="px-3.5 py-2.5 rounded-xl bg-obsidian/75 border border-alabaster/10 flex items-center justify-between">
+                  <span class="text-slate-300">Acabado de Muros</span>
+                  <div class="flex items-center gap-1.5">
+                    <button
+                      v-for="sw in wallSwatches"
+                      :key="sw.value"
+                      type="button"
+                      :title="sw.label"
+                      @click="poliWallColor = sw.value"
+                      :class="[
+                        'w-5 h-5 rounded-full border transition-transform cursor-pointer',
+                        poliWallColor === sw.value
+                          ? 'border-gold-bright scale-110 ring-2 ring-gold/40'
+                          : 'border-alabaster/25 opacity-70 hover:opacity-100'
+                      ]"
+                      :style="{ backgroundColor: sw.value }"
+                    ></button>
+                  </div>
+                </div>
+              </template>
+
+              <button
+                type="button"
+                @click="stadiumLightsOn = !stadiumLightsOn"
+                :class="[
+                  'w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl border text-xs font-medium transition cursor-pointer',
+                  stadiumLightsOn
+                    ? 'bg-gold/20 border-gold-bright text-gold-bright'
+                    : 'bg-obsidian/75 border-alabaster/10 text-sand-muted'
+                ]"
+              >
+                <span>Luminarias del Recinto</span>
+                <span class="font-mono text-[10px]">{{ stadiumLightsOn ? 'ENCENDIDAS' : 'ATENUADAS' }}</span>
+              </button>
+            </div>
+          </div>
+        </aside>
       </div>
     </main>
   </div>
@@ -618,16 +796,13 @@ watch(activeVenue, () => {
 @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@700;800&display=swap');
 
 :root {
-  /* Derivados de Negro (Obsidiana, Carbón, Grafito) */
   --bg-obsidian: #090a0d;
   --bg-carbon: #101218;
   --bg-graphite: #171a23;
 
-  /* Derivados de Blanco (Alabastro cálido, Arena suave) */
   --text-alabaster: #f3efe6;
   --text-sand: #a8a295;
 
-  /* Oro Champán y Seda Dorada */
   --gold-primary: #d4af37;
   --gold-bright: #e8cc75;
   --gold-deep: #8c6d1f;
@@ -682,7 +857,6 @@ watch(activeVenue, () => {
   border-color: rgba(212, 175, 55, 0.45);
 }
 
-/* Sombra dorada del header flotante */
 .shadow-gold-ambient {
   box-shadow:
     0 16px 42px -12px rgba(212, 175, 55, 0.32),
@@ -700,9 +874,21 @@ watch(activeVenue, () => {
     radial-gradient(circle at 50% 50%, transparent 35%, var(--bg-obsidian) 95%);
 }
 
-/* ============================================================================
-   SISTEMA DE BOTONES VANGUARDISTAS (ACTIVO / HOVER / INACTIVO)
-   ============================================================================ */
+.hud-scrollbar::-webkit-scrollbar {
+  width: 5px;
+}
+.hud-scrollbar::-webkit-scrollbar-track {
+  background: rgba(9, 10, 13, 0.5);
+  border-radius: 9999px;
+}
+.hud-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(212, 175, 55, 0.35);
+  border-radius: 9999px;
+}
+.hud-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(232, 204, 117, 0.65);
+}
+
 .btn-vanguard {
   position: relative;
   overflow: hidden;
@@ -714,7 +900,6 @@ watch(activeVenue, () => {
     color 0.22s ease;
 }
 
-/* Destello diagonal sutil en hover para botones habilitados */
 .btn-vanguard:not(:disabled)::after {
   content: '';
   position: absolute;
@@ -729,7 +914,6 @@ watch(activeVenue, () => {
   transform: translateX(120%);
 }
 
-/* 1. Estado ACTIVO */
 .btn-state-active {
   background: linear-gradient(135deg, rgba(212, 175, 55, 0.26) 0%, rgba(140, 109, 31, 0.18) 100%);
   border: 1px solid rgba(232, 204, 117, 0.72);
@@ -748,7 +932,6 @@ watch(activeVenue, () => {
     inset 0 1px 0 rgba(243, 239, 230, 0.35);
 }
 
-/* 2. Estado DISPONIBLE / IDLE (con hover interactivo) */
 .btn-state-idle {
   background-color: rgba(23, 26, 35, 0.75);
   border: 1px solid rgba(243, 239, 230, 0.14);
@@ -764,7 +947,6 @@ watch(activeVenue, () => {
   box-shadow: 0 6px 20px -6px rgba(212, 175, 55, 0.28);
 }
 
-/* 3. Estado INACTIVO / DESHABILITADO */
 .btn-state-disabled,
 .btn-vanguard:disabled {
   background-color: rgba(16, 18, 24, 0.45);
